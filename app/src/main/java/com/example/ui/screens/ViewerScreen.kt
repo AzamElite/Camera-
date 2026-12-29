@@ -357,13 +357,19 @@ fun ViewerScreen(
                                 ) {
                                     Column(modifier = Modifier.padding(12.dp)) {
                                         Text(
-                                            text = "REMOTE SIGNALING SERVER",
+                                            text = "INTERNET TLS SIGNALING RELAY",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = CyanSecondary
                                         )
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
-                                            text = settings.remoteSignalingUrl,
+                                            text = if (settings.remoteSignalingUrl.contains("broker.emqx.io") ||
+                                                settings.remoteSignalingUrl.contains("broker.hivemq.com")
+                                            ) {
+                                                "Built-in Public TLS Relay (${settings.remoteSignalingUrl})"
+                                            } else {
+                                                settings.remoteSignalingUrl
+                                            },
                                             fontFamily = JetBrainsMonoFontFamily,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = Color.White,
@@ -445,7 +451,7 @@ private fun RemoteVideoViewport(
             contentAlignment = Alignment.Center
         ) {
             val track = viewerState.remoteVideoTrack
-            if (track != null && viewerState.status == ViewerStatus.STREAMING) {
+            if (track != null && (viewerState.status == ViewerStatus.STREAMING || viewerState.status == ViewerStatus.CONNECTING)) {
                 WebRtcVideoRenderer(
                     videoTrack = track,
                     eglBaseContext = eglBaseContext,
@@ -540,6 +546,7 @@ private fun WebRtcVideoRenderer(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 init(eglBaseContext, null)
+                setMirror(false)
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                 setEnableHardwareScaler(true)
                 rendererRef = this
@@ -551,11 +558,13 @@ private fun WebRtcVideoRenderer(
     DisposableEffect(videoTrack, rendererRef) {
         val renderer = rendererRef
         if (renderer != null) {
+            videoTrack.setEnabled(true)
             videoTrack.addSink(renderer)
         }
         onDispose {
             if (renderer != null) {
                 runCatching { videoTrack.removeSink(renderer) }
+                runCatching { renderer.clearImage() }
             }
         }
     }

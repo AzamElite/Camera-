@@ -66,6 +66,11 @@ class WebRtcEngine(private val context: Context) {
     private var localAudioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
 
+    private val iceLock = Any()
+    private var remoteDescriptionSet = false
+    private val pendingRemoteIceCandidates = mutableListOf<IceCandidate>()
+    private val remoteTrackEmitted = AtomicBoolean(false)
+
     private var lastBytesTotal: Long = 0L
     private var lastStatsTimeMs: Long = 0L
 
@@ -189,7 +194,10 @@ class WebRtcEngine(private val context: Context) {
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(answer: SessionDescription) {
                         pc.setLocalDescription(object : SdpObserver {
-                            override fun onSetSuccess() = onAnswerCreated(answer)
+                            override fun onSetSuccess() {
+                                flushPendingIceCandidates(pc)
+                                onAnswerCreated(answer)
+                            }
                             override fun onSetFailure(err: String?) =
                                 onError(err ?: "Failed to set local answer")
                             override fun onCreateSuccess(p0: SessionDescription?) {}
@@ -217,6 +225,7 @@ class WebRtcEngine(private val context: Context) {
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
                 Log.d(TAG, "Remote answer applied")
+                flushPendingIceCandidates(pc)
             }
 
             override fun onSetFailure(err: String?) = onError(err ?: "Failed to apply remote answer")
@@ -226,7 +235,29 @@ class WebRtcEngine(private val context: Context) {
     }
 
     fun addIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
-        peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
+        val ice = IceCandidate(sdpMid, sdpMLineIndex, candidate)
+        val activePc: PeerConnection
+        synchronized(iceLock) {
+            val pc = peerConnection
+            if (pc == null || !remoteDescriptionSet) {
+                pendingRemoteIceCandidates.add(ice)
+                return
+            }
+            activePc = pc
+        }
+        activePc.addIceCandidate(ice)
+    }
+
+    private fun flushPendingIceCandidates(pc: PeerConnection) {
+        val toAdd: List<IceCandidate>
+        synchronized(iceLock) {
+            remoteDescriptionSet = true
+            toAdd = pendingRemoteIceCandidates.toList()
+            pendingRemoteIceCandidates.clear()
+        }
+        toAdd.forEach { ice ->
+            pc.addIceCandidate(ice)
+        }
     }
 
     fun pushCameraXFrame(imageProxy: ImageProxy) {
@@ -351,19 +382,45 @@ class WebRtcEngine(private val context: Context) {
         onConnectionStateChange: (PeerConnection.PeerConnectionState) -> Unit
     ): PeerConnection? {
         val iceServers = mutableListOf<PeerConnection.IceServer>()
-        if (stunUrl.isNotBlank()) {
-            iceServers.add(PeerConnection.IceServer.builder(stunUrl.trim()).createIceServer())
+        val stunList = linkedSetOf<String>()
+        stunUrl.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .forEach { stunList.add(it) }
+        stunList.add("stun:stun.l.google.com:19302")
+        stunList.add("stun:stun1.l.google.com:19302")
+        stunList.add("stun:stun2.l.google.com:19302")
+        stunList.add("stun:stun.cloudflare.com:3478")
+
+        stunList.forEach { url ->
+            iceServers.add(PeerConnection.IceServer.builder(url).createIceServer())
         }
         if (turnUrl.isNotBlank()) {
-            val builder = PeerConnection.IceServer.builder(turnUrl.trim())
-            if (turnUser.isNotBlank()) builder.setUsername(turnUser.trim())
-            if (turnCred.isNotBlank()) builder.setPassword(turnCred.trim())
-            iceServers.add(builder.createIceServer())
+            turnUrl.split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { tUrl ->
+                    val builder = PeerConnection.IceServer.builder(tUrl)
+                    if (turnUser.isNotBlank()) builder.setUsername(turnUser.trim())
+                    if (turnCred.isNotBlank()) builder.setPassword(turnCred.trim())
+                    iceServers.add(builder.createIceServer())
+                }
         }
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+        }
+
+        fun emitRemoteVideoIfVideo(track: org.webrtc.MediaStreamTrack?) {
+            if (track is VideoTrack) {
+                track.setEnabled(true)
+                if (remoteTrackEmitted.compareAndSet(false, true)) {
+                    onRemoteVideoTrack(track)
+                }
+            }
         }
 
         return peerConnectionFactory.createPeerConnection(
@@ -375,22 +432,18 @@ class WebRtcEngine(private val context: Context) {
                 override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
                 override fun onIceCandidate(candidate: IceCandidate) = onIceCandidate(candidate)
                 override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-                override fun onAddStream(stream: MediaStream?) {}
+                override fun onAddStream(stream: MediaStream?) {
+                    stream?.videoTracks?.firstOrNull()?.let { emitRemoteVideoIfVideo(it) }
+                }
                 override fun onRemoveStream(stream: MediaStream?) {}
                 override fun onDataChannel(channel: DataChannel?) {}
                 override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-                    val track = receiver?.track()
-                    if (track is VideoTrack) {
-                        onRemoteVideoTrack(track)
-                    }
+                    emitRemoteVideoIfVideo(receiver?.track())
                 }
 
                 override fun onTrack(transceiver: RtpTransceiver?) {
-                    val track = transceiver?.receiver?.track()
-                    if (track is VideoTrack) {
-                        onRemoteVideoTrack(track)
-                    }
+                    emitRemoteVideoIfVideo(transceiver?.receiver?.track())
                 }
 
                 override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
@@ -403,6 +456,11 @@ class WebRtcEngine(private val context: Context) {
     fun closeSession() {
         lastBytesTotal = 0L
         lastStatsTimeMs = 0L
+        remoteTrackEmitted.set(false)
+        synchronized(iceLock) {
+            remoteDescriptionSet = false
+            pendingRemoteIceCandidates.clear()
+        }
         runCatching { localVideoTrack?.setEnabled(false) }
         runCatching { localVideoTrack?.dispose() }
         localVideoTrack = null

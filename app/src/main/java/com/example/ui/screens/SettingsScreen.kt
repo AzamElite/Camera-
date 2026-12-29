@@ -151,7 +151,10 @@ fun SettingsScreen(
                                     onUpdateRemoteSignalingUrl(it.trim())
                                 }
                             },
-                            label = { Text("Remote Secure Signaling URL (wss://...)") },
+                            label = { Text("Internet Relay URL (Built-in WSS MQTT or custom)") },
+                            supportingText = {
+                                Text("Default: wss://broker.emqx.io:8084/mqtt (works over mobile data & Internet)")
+                            },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyMedium.copy(
                                 fontFamily = JetBrainsMonoFontFamily

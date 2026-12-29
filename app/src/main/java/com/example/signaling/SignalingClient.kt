@@ -3,6 +3,7 @@ package com.example.signaling
 import android.util.Log
 import kotlinx.serialization.encodeToString
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -20,8 +21,9 @@ class SignalingClient(
     }
 
     private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .pingInterval(15, TimeUnit.SECONDS)
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 

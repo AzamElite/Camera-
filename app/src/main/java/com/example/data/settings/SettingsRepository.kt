@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ConnectionMode
 import com.example.data.model.VideoQualityPreset
+import com.example.signaling.MqttWebSocketSignalingClient
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -21,7 +22,7 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 data class AppSettings(
     val deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
     val defaultMode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
-    val remoteSignalingUrl: String = "wss://elite-camera-signal.example.com/ws",
+    val remoteSignalingUrl: String = MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
     val localServerPort: Int = 8443,
     val stunServerUrl: String = "stun:stun.l.google.com:19302",
     val turnServerUrl: String = "",
@@ -50,6 +51,19 @@ class SettingsRepository(private val context: Context) {
         val ENABLE_AUDIO = booleanPreferencesKey("enable_audio")
     }
 
+    companion object {
+        fun normalizeRemoteSignalingUrl(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.isBlank() ||
+                trimmed.contains("elite-camera-signal.example.com", ignoreCase = true)
+            ) {
+                MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER
+            } else {
+                trimmed
+            }
+        }
+    }
+
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
         val default = AppSettings()
         AppSettings(
@@ -57,8 +71,7 @@ class SettingsRepository(private val context: Context) {
             defaultMode = prefs[Keys.DEFAULT_MODE]?.let { name ->
                 ConnectionMode.entries.find { it.name == name }
             } ?: default.defaultMode,
-            remoteSignalingUrl = prefs[Keys.REMOTE_SIGNALING_URL]?.takeIf { it.isNotBlank() }
-                ?: default.remoteSignalingUrl,
+            remoteSignalingUrl = normalizeRemoteSignalingUrl(prefs[Keys.REMOTE_SIGNALING_URL]),
             localServerPort = prefs[Keys.LOCAL_SERVER_PORT] ?: default.localServerPort,
             stunServerUrl = prefs[Keys.STUN_SERVER_URL]?.takeIf { it.isNotBlank() }
                 ?: default.stunServerUrl,
@@ -81,7 +94,7 @@ class SettingsRepository(private val context: Context) {
                 defaultMode = prefs[Keys.DEFAULT_MODE]?.let { n ->
                     ConnectionMode.entries.find { it.name == n }
                 } ?: ConnectionMode.LOCAL_WIFI,
-                remoteSignalingUrl = prefs[Keys.REMOTE_SIGNALING_URL] ?: AppSettings().remoteSignalingUrl,
+                remoteSignalingUrl = normalizeRemoteSignalingUrl(prefs[Keys.REMOTE_SIGNALING_URL]),
                 localServerPort = prefs[Keys.LOCAL_SERVER_PORT] ?: 8443,
                 stunServerUrl = prefs[Keys.STUN_SERVER_URL] ?: AppSettings().stunServerUrl,
                 turnServerUrl = prefs[Keys.TURN_SERVER_URL] ?: "",
@@ -97,7 +110,7 @@ class SettingsRepository(private val context: Context) {
             val updated = transform(current)
             prefs[Keys.DEVICE_NAME] = updated.deviceName
             prefs[Keys.DEFAULT_MODE] = updated.defaultMode.name
-            prefs[Keys.REMOTE_SIGNALING_URL] = updated.remoteSignalingUrl
+            prefs[Keys.REMOTE_SIGNALING_URL] = normalizeRemoteSignalingUrl(updated.remoteSignalingUrl)
             prefs[Keys.LOCAL_SERVER_PORT] = updated.localServerPort.coerceIn(1024, 65535)
             prefs[Keys.STUN_SERVER_URL] = updated.stunServerUrl
             prefs[Keys.TURN_SERVER_URL] = updated.turnServerUrl

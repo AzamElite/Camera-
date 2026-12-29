@@ -9,11 +9,14 @@ import com.example.data.local.ConnectionHistoryEntity
 import com.example.data.model.ConnectionMode
 import com.example.data.model.HostStatus
 import com.example.data.settings.AppSettings
+import com.example.data.settings.SettingsRepository
 import com.example.security.PairingCodeGenerator
 import com.example.security.SignalCrypto
 import com.example.service.HostSessionState
 import com.example.service.ViewerSessionState
 import com.example.signaling.LocalWebSocketSignalingServer
+import com.example.signaling.MqttCodec
+import com.example.signaling.MqttWebSocketSignalingClient
 import com.example.signaling.SignalTypes
 import com.example.signaling.SignalingClient
 import com.example.signaling.SignalingEnvelope
@@ -229,5 +232,41 @@ class EliteCameraTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithText("No Connection Logs Yet").assertIsDisplayed()
+    }
+
+    @Test
+    fun `mqtt codec encodes and decodes fragmented publish packets and normalizes legacy url`() {
+        val pub1 = MqttCodec.encodePublish("elitecam/v2/abc/to_host/1", "{\"type\":\"join_room\"}", qos = 1, packetId = 7)
+        val pub2 = MqttCodec.encodePublish("elitecam/v2/abc/to_viewer/1", "{\"type\":\"pair_approved\"}", qos = 1, packetId = 8)
+        val combined = pub1 + pub2
+
+        // Feed fragmented chunks across decodeStream
+        val firstHalf = combined.copyOfRange(0, 12)
+        val (p1, rem1) = MqttCodec.decodeStream(firstHalf)
+        assertTrue(p1.isEmpty())
+
+        val secondHalf = rem1 + combined.copyOfRange(12, combined.size)
+        val (p2, rem2) = MqttCodec.decodeStream(secondHalf)
+        assertEquals(2, p2.size)
+        assertTrue(rem2.isEmpty())
+
+        val parsed1 = MqttCodec.parsePublish(p2[0])!!
+        assertEquals("elitecam/v2/abc/to_host/1", parsed1.topic)
+        assertEquals("{\"type\":\"join_room\"}", parsed1.payload)
+        assertEquals(7, parsed1.packetId)
+
+        val parsed2 = MqttCodec.parsePublish(p2[1])!!
+        assertEquals("{\"type\":\"pair_approved\"}", parsed2.payload)
+        assertEquals(8, parsed2.packetId)
+
+        // Legacy placeholder URL automatically heals to live public TLS MQTT broker
+        assertEquals(
+            MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
+            SettingsRepository.normalizeRemoteSignalingUrl("wss://elite-camera-signal.example.com/ws")
+        )
+        // Topic hash hides raw 6-digit pairing code
+        val topic = MqttWebSocketSignalingClient.roomTopicPrefix("123456")
+        assertTrue(topic.startsWith("elitecam/v2/"))
+        assertFalse(topic.contains("123456"))
     }
 }

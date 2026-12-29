@@ -28,6 +28,7 @@ import com.example.security.SignalCrypto
 import com.example.signaling.DecryptedRtcPayload
 import com.example.signaling.LocalNsdHelper
 import com.example.signaling.LocalWebSocketSignalingServer
+import com.example.signaling.MqttWebSocketSignalingClient
 import com.example.signaling.SignalTypes
 import com.example.signaling.SignalingClient
 import com.example.signaling.SignalingEnvelope
@@ -104,10 +105,15 @@ class StreamController(
 
     private var localServer: LocalWebSocketSignalingServer? = null
     private var remoteHostSignalClient: SignalingClient? = null
+    private var remoteHostMqttClient: MqttWebSocketSignalingClient? = null
+    private var activeHostMqttRoomTopic: String? = null
     private var viewerSignalClient: SignalingClient? = null
+    private var viewerMqttClient: MqttWebSocketSignalingClient? = null
+    private var viewerMqttRoomTopic: String? = null
 
     private var hostTickerJob: Job? = null
     private var viewerStatsJob: Job? = null
+    private var viewerTimeoutJob: Job? = null
     private var nsdCollectorJob: Job? = null
 
     private var hostId: String = SignalCrypto.randomSessionId().take(12)
@@ -246,18 +252,32 @@ class StreamController(
         if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
             localServer?.updatePairingCode(code, expiresAt)
         } else {
+            val isBrokenOrUnconnected = _hostState.value.status == HostStatus.ERROR ||
+                (remoteHostMqttClient == null && remoteHostSignalClient == null)
+            if (isBrokenOrUnconnected) {
+                startRemoteHostSignaling(settings, code, expiresAt)
+                return
+            }
             hostRemoteKeyPair = SignalCrypto.generateEphemeralKeyPair()
-            remoteHostSignalClient?.send(
-                SignalingEnvelope(
-                    type = SignalTypes.REGISTER_HOST,
-                    hostId = hostId,
-                    hostName = settings.deviceName,
-                    code = code,
-                    ttlSeconds = settings.pairingExpirySeconds,
-                    requireApproval = settings.requireHostApproval,
-                    hostPubKey = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
+            val mqtt = remoteHostMqttClient
+            if (mqtt != null) {
+                activeHostMqttRoomTopic?.let { oldTopic -> mqtt.unsubscribe("$oldTopic/to_host/+") }
+                val newTopic = MqttWebSocketSignalingClient.roomTopicPrefix(code)
+                activeHostMqttRoomTopic = newTopic
+                mqtt.subscribe("$newTopic/to_host/+")
+            } else {
+                remoteHostSignalClient?.send(
+                    SignalingEnvelope(
+                        type = SignalTypes.REGISTER_HOST,
+                        hostId = hostId,
+                        hostName = settings.deviceName,
+                        code = code,
+                        ttlSeconds = settings.pairingExpirySeconds,
+                        requireApproval = settings.requireHostApproval,
+                        hostPubKey = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -359,7 +379,72 @@ class StreamController(
     ) {
         stopSignalingTransports()
         hostRemoteKeyPair = SignalCrypto.generateEphemeralKeyPair()
-        val url = settings.remoteSignalingUrl.trim()
+        val url = SettingsRepository.normalizeRemoteSignalingUrl(settings.remoteSignalingUrl)
+
+        if (MqttWebSocketSignalingClient.isMqttRelayUrl(url)) {
+            val roomTopic = MqttWebSocketSignalingClient.roomTopicPrefix(code)
+            activeHostMqttRoomTopic = roomTopic
+            val chain = MqttWebSocketSignalingClient.resolveBrokerChain(url)
+            val mqtt = MqttWebSocketSignalingClient(
+                urls = chain,
+                onReady = {
+                    val activeTopic = activeHostMqttRoomTopic ?: roomTopic
+                    remoteHostMqttClient?.subscribe("$activeTopic/to_host/+") {
+                        scope.launch {
+                            if (_hostState.value.status != HostStatus.IDLE) {
+                                _hostState.update {
+                                    it.copy(
+                                        status = if (it.connectedViewer != null) HostStatus.STREAMING else HostStatus.WAITING_FOR_VIEWER,
+                                        serverEndpointLabel = "Internet TLS Relay (${chain.first().substringAfter("://").substringBefore(":")})",
+                                        errorMessage = null
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                onEnvelope = { _, env ->
+                    scope.launch { handleRemoteHostMessage(env) }
+                },
+                onDisconnected = { reason ->
+                    scope.launch {
+                        if (_hostState.value.status != HostStatus.IDLE) {
+                            _hostState.update {
+                                it.copy(status = HostStatus.ERROR, errorMessage = reason)
+                            }
+                        }
+                    }
+                },
+                onError = { err ->
+                    scope.launch {
+                        if (_hostState.value.status != HostStatus.IDLE) {
+                            _hostState.update {
+                                it.copy(
+                                    status = HostStatus.ERROR,
+                                    errorMessage = "Internet relay unreachable: $err. Check internet connection or tap New Code to retry."
+                                )
+                            }
+                        }
+                    }
+                }
+            )
+            remoteHostMqttClient = mqtt
+            _hostState.update {
+                it.copy(
+                    status = HostStatus.STARTING,
+                    serverEndpointLabel = "Connecting Internet TLS Relay...",
+                    errorMessage = null,
+                    pairingCode = PairingCodeState(
+                        code = code,
+                        expiresAtMs = expiresAt,
+                        remainingSeconds = settings.pairingExpirySeconds,
+                        isExpired = false
+                    )
+                )
+            }
+            mqtt.connect()
+            return
+        }
 
         val client = SignalingClient(
             onConnected = {
@@ -375,21 +460,25 @@ class StreamController(
                     )
                 )
             },
-            onMessage = { env -> handleRemoteHostMessage(env) },
+            onMessage = { env -> scope.launch { handleRemoteHostMessage(env) } },
             onClosed = { reason ->
-                if (_hostState.value.status != HostStatus.IDLE) {
-                    _hostState.update {
-                        it.copy(status = HostStatus.ERROR, errorMessage = reason)
+                scope.launch {
+                    if (_hostState.value.status != HostStatus.IDLE) {
+                        _hostState.update {
+                            it.copy(status = HostStatus.ERROR, errorMessage = reason)
+                        }
                     }
                 }
             },
             onFailure = { err ->
-                if (_hostState.value.status != HostStatus.IDLE) {
-                    _hostState.update {
-                        it.copy(
-                            status = HostStatus.ERROR,
-                            errorMessage = "Remote signaling unreachable: $err"
-                        )
+                scope.launch {
+                    if (_hostState.value.status != HostStatus.IDLE) {
+                        _hostState.update {
+                            it.copy(
+                                status = HostStatus.ERROR,
+                                errorMessage = "Remote signaling unreachable: $err"
+                            )
+                        }
                     }
                 }
             }
@@ -398,6 +487,7 @@ class StreamController(
         _hostState.update {
             it.copy(
                 serverEndpointLabel = url,
+                errorMessage = null,
                 pairingCode = PairingCodeState(
                     code = code,
                     expiresAtMs = expiresAt,
@@ -424,24 +514,32 @@ class StreamController(
                 }
             }
 
+            SignalTypes.JOIN_ROOM,
             SignalTypes.INCOMING_PAIR_REQUEST -> {
                 val codeState = _hostState.value.pairingCode
                 val hasLimit = codeState.expiresAtMs > 0L && codeState.expiresAtMs != Long.MAX_VALUE
                 if (codeState.isExpired || (hasLimit && System.currentTimeMillis() > codeState.expiresAtMs)) {
-                    remoteHostSignalClient?.send(
-                        SignalingEnvelope(
-                            type = SignalTypes.REJECT_VIEWER,
-                            requestId = env.requestId,
-                            reason = "Pairing code expired"
-                        )
+                    val rejectEnv = SignalingEnvelope(
+                        type = SignalTypes.PAIR_REJECTED,
+                        requestId = env.requestId,
+                        reason = "Pairing code expired"
                     )
+                    val mqtt = remoteHostMqttClient
+                    val roomTopic = activeHostMqttRoomTopic
+                    if (mqtt != null && roomTopic != null) {
+                        mqtt.publish("$roomTopic/to_viewer/${env.requestId}", rejectEnv)
+                    } else {
+                        remoteHostSignalClient?.send(
+                            rejectEnv.copy(type = SignalTypes.REJECT_VIEWER)
+                        )
+                    }
                     return
                 }
                 val req = PendingViewerRequest(
                     requestId = env.requestId,
                     viewerName = env.viewerName.ifBlank { "Remote Viewer" },
                     deviceModel = env.deviceModel.ifBlank { "Android" },
-                    endpointLabel = "Remote WSS Relay",
+                    endpointLabel = if (remoteHostMqttClient != null) "Internet TLS Relay" else "Remote WSS Relay",
                     requestedAtMs = System.currentTimeMillis()
                 )
                 pendingViewerRequests[req.requestId] = req
@@ -485,15 +583,30 @@ class StreamController(
             localServer?.approveViewer(requestId)
         } else {
             val pubKeyB64 = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
-            remoteHostSignalClient?.send(
-                SignalingEnvelope(
-                    type = SignalTypes.APPROVE_VIEWER,
-                    requestId = requestId,
-                    hostId = hostId,
-                    hostName = cachedSettings.deviceName,
-                    hostPubKey = pubKeyB64
+            val mqtt = remoteHostMqttClient
+            val roomTopic = activeHostMqttRoomTopic
+            if (mqtt != null && roomTopic != null) {
+                mqtt.publish(
+                    "$roomTopic/to_viewer/$requestId",
+                    SignalingEnvelope(
+                        type = SignalTypes.PAIR_APPROVED,
+                        requestId = requestId,
+                        hostId = hostId,
+                        hostName = cachedSettings.deviceName,
+                        hostPubKey = pubKeyB64
+                    )
                 )
-            )
+            } else {
+                remoteHostSignalClient?.send(
+                    SignalingEnvelope(
+                        type = SignalTypes.APPROVE_VIEWER,
+                        requestId = requestId,
+                        hostId = hostId,
+                        hostName = cachedSettings.deviceName,
+                        hostPubKey = pubKeyB64
+                    )
+                )
+            }
         }
         beginHostWebRtcForViewer(req, viewerPubKey)
     }
@@ -504,13 +617,26 @@ class StreamController(
         if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
             localServer?.rejectViewer(requestId, reason)
         } else {
-            remoteHostSignalClient?.send(
-                SignalingEnvelope(
-                    type = SignalTypes.REJECT_VIEWER,
-                    requestId = requestId,
-                    reason = reason
+            val mqtt = remoteHostMqttClient
+            val roomTopic = activeHostMqttRoomTopic
+            if (mqtt != null && roomTopic != null) {
+                mqtt.publish(
+                    "$roomTopic/to_viewer/$requestId",
+                    SignalingEnvelope(
+                        type = SignalTypes.PAIR_REJECTED,
+                        requestId = requestId,
+                        reason = reason
+                    )
                 )
-            )
+            } else {
+                remoteHostSignalClient?.send(
+                    SignalingEnvelope(
+                        type = SignalTypes.REJECT_VIEWER,
+                        requestId = requestId,
+                        reason = reason
+                    )
+                )
+            }
         }
         _hostState.update {
             it.copy(
@@ -561,34 +687,42 @@ class StreamController(
             quality = settings.videoQuality,
             includeAudio = _hostState.value.audioEnabled,
             onIceCandidate = { ice ->
-                sendEncryptedToViewer(
-                    req.requestId,
-                    DecryptedRtcPayload(
-                        kind = "ice",
-                        sdpMid = ice.sdpMid ?: "",
-                        sdpMLineIndex = ice.sdpMLineIndex,
-                        candidate = ice.sdp
+                scope.launch {
+                    sendEncryptedToViewer(
+                        req.requestId,
+                        DecryptedRtcPayload(
+                            kind = "ice",
+                            sdpMid = ice.sdpMid ?: "",
+                            sdpMLineIndex = ice.sdpMLineIndex,
+                            candidate = ice.sdp
+                        )
                     )
-                )
+                }
             },
             onOfferCreated = { offer ->
-                sendEncryptedToViewer(
-                    req.requestId,
-                    DecryptedRtcPayload(kind = "offer", sdp = offer.description)
-                )
+                scope.launch {
+                    sendEncryptedToViewer(
+                        req.requestId,
+                        DecryptedRtcPayload(kind = "offer", sdp = offer.description)
+                    )
+                }
             },
             onConnectionStateChange = { pcState ->
-                if (pcState == PeerConnection.PeerConnectionState.DISCONNECTED ||
-                    pcState == PeerConnection.PeerConnectionState.FAILED ||
-                    pcState == PeerConnection.PeerConnectionState.CLOSED
-                ) {
-                    if (activeViewerRequestId == req.requestId) {
-                        handleActiveViewerDropped("WebRTC connection ${pcState.name.lowercase()}")
+                scope.launch {
+                    if (pcState == PeerConnection.PeerConnectionState.DISCONNECTED ||
+                        pcState == PeerConnection.PeerConnectionState.FAILED ||
+                        pcState == PeerConnection.PeerConnectionState.CLOSED
+                    ) {
+                        if (activeViewerRequestId == req.requestId) {
+                            handleActiveViewerDropped("WebRTC connection ${pcState.name.lowercase()}")
+                        }
                     }
                 }
             },
             onError = { err ->
-                _hostState.update { it.copy(errorMessage = err) }
+                scope.launch {
+                    _hostState.update { it.copy(errorMessage = err) }
+                }
             }
         )
     }
@@ -600,14 +734,19 @@ class StreamController(
         if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
             localServer?.sendEncryptedSignal(requestId, iv, cipher)
         } else {
-            remoteHostSignalClient?.send(
-                SignalingEnvelope(
-                    type = SignalTypes.ENCRYPTED_SIGNAL,
-                    requestId = requestId,
-                    iv = iv,
-                    ciphertext = cipher
-                )
+            val env = SignalingEnvelope(
+                type = SignalTypes.ENCRYPTED_SIGNAL,
+                requestId = requestId,
+                iv = iv,
+                ciphertext = cipher
             )
+            val mqtt = remoteHostMqttClient
+            val roomTopic = activeHostMqttRoomTopic
+            if (mqtt != null && roomTopic != null) {
+                mqtt.publish("$roomTopic/to_viewer/$requestId", env)
+            } else {
+                remoteHostSignalClient?.send(env)
+            }
         }
     }
 
@@ -745,6 +884,20 @@ class StreamController(
 
         localServer?.invalidatePairingCode()
         localServer?.notifyHostStopped()
+        val reqId = activeViewerRequestId
+        val mqtt = remoteHostMqttClient
+        val roomTopic = activeHostMqttRoomTopic
+        if (mqtt != null && roomTopic != null && reqId != null) {
+            mqtt.publish(
+                "$roomTopic/to_viewer/$reqId",
+                SignalingEnvelope(
+                    type = SignalTypes.HOST_STOPPED,
+                    requestId = reqId,
+                    hostId = hostId,
+                    reason = statusReason
+                )
+            )
+        }
         remoteHostSignalClient?.send(
             SignalingEnvelope(type = SignalTypes.HOST_STOPPED, hostId = hostId)
         )
@@ -768,6 +921,9 @@ class StreamController(
         localServer = null
         remoteHostSignalClient?.disconnect()
         remoteHostSignalClient = null
+        remoteHostMqttClient?.disconnect()
+        remoteHostMqttClient = null
+        activeHostMqttRoomTopic = null
     }
 
     // ==================== VIEWER MODE ====================
@@ -842,7 +998,7 @@ class StreamController(
                         }
                     }
                 }
-                ConnectionMode.REMOTE_RELAY -> settings.remoteSignalingUrl.trim()
+                ConnectionMode.REMOTE_RELAY -> SettingsRepository.normalizeRemoteSignalingUrl(settings.remoteSignalingUrl)
             }
 
             viewerEndpointUsed = targetUrl
@@ -853,6 +1009,64 @@ class StreamController(
                     remoteVideoTrack = null,
                     telemetry = StreamTelemetry()
                 )
+            }
+
+            if (state.mode == ConnectionMode.REMOTE_RELAY && MqttWebSocketSignalingClient.isMqttRelayUrl(targetUrl)) {
+                val roomTopic = MqttWebSocketSignalingClient.roomTopicPrefix(code)
+                viewerMqttRoomTopic = roomTopic
+                val chain = MqttWebSocketSignalingClient.resolveBrokerChain(targetUrl)
+                val mqtt = MqttWebSocketSignalingClient(
+                    urls = chain,
+                    onReady = {
+                        viewerMqttClient?.subscribe("$roomTopic/to_viewer/$viewerRequestId") {
+                            viewerMqttClient?.publish(
+                                "$roomTopic/to_host/$viewerRequestId",
+                                SignalingEnvelope(
+                                    type = SignalTypes.JOIN_ROOM,
+                                    requestId = viewerRequestId,
+                                    code = code,
+                                    viewerName = settings.deviceName,
+                                    deviceModel = Build.MODEL,
+                                    viewerPubKey = SignalCrypto.encodePublicKey(viewerKeyPair!!.public)
+                                )
+                            )
+                            scope.launch {
+                                _viewerState.update { it.copy(status = ViewerStatus.AWAITING_APPROVAL) }
+                                viewerTimeoutJob?.cancel()
+                                viewerTimeoutJob = launch {
+                                    delay(20_000L)
+                                    if (_viewerState.value.status == ViewerStatus.AWAITING_APPROVAL) {
+                                        disconnectViewerInternal(
+                                            ViewerStatus.ERROR,
+                                            "No Camera Host responded for code $code on Internet Relay. Verify the code on the Host phone."
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onEnvelope = { _, env ->
+                        scope.launch { handleViewerSignalMessage(env, code, settings) }
+                    },
+                    onDisconnected = { reason ->
+                        scope.launch {
+                            if (_viewerState.value.status == ViewerStatus.STREAMING ||
+                                _viewerState.value.status == ViewerStatus.CONNECTING ||
+                                _viewerState.value.status == ViewerStatus.AWAITING_APPROVAL
+                            ) {
+                                disconnectViewerInternal(ViewerStatus.DISCONNECTED, reason)
+                            }
+                        }
+                    },
+                    onError = { err ->
+                        scope.launch {
+                            disconnectViewerInternal(ViewerStatus.ERROR, "Internet relay unreachable: $err")
+                        }
+                    }
+                )
+                viewerMqttClient = mqtt
+                mqtt.connect()
+                return@launch
             }
 
             val client = SignalingClient(
@@ -868,20 +1082,26 @@ class StreamController(
                                 viewerPubKey = SignalCrypto.encodePublicKey(viewerKeyPair!!.public)
                             )
                         )
-                        _viewerState.update { it.copy(status = ViewerStatus.AWAITING_APPROVAL) }
+                        scope.launch {
+                            _viewerState.update { it.copy(status = ViewerStatus.AWAITING_APPROVAL) }
+                        }
                     }
                 },
-                onMessage = { env -> handleViewerSignalMessage(env, code, settings) },
+                onMessage = { env -> scope.launch { handleViewerSignalMessage(env, code, settings) } },
                 onClosed = { reason ->
-                    if (_viewerState.value.status == ViewerStatus.STREAMING ||
-                        _viewerState.value.status == ViewerStatus.CONNECTING ||
-                        _viewerState.value.status == ViewerStatus.AWAITING_APPROVAL
-                    ) {
-                        disconnectViewerInternal(ViewerStatus.DISCONNECTED, reason)
+                    scope.launch {
+                        if (_viewerState.value.status == ViewerStatus.STREAMING ||
+                            _viewerState.value.status == ViewerStatus.CONNECTING ||
+                            _viewerState.value.status == ViewerStatus.AWAITING_APPROVAL
+                        ) {
+                            disconnectViewerInternal(ViewerStatus.DISCONNECTED, reason)
+                        }
                     }
                 },
                 onFailure = { err ->
-                    disconnectViewerInternal(ViewerStatus.ERROR, err)
+                    scope.launch {
+                        disconnectViewerInternal(ViewerStatus.ERROR, err)
+                    }
                 }
             )
             viewerSignalClient = client
@@ -917,6 +1137,7 @@ class StreamController(
             }
 
             SignalTypes.PAIR_APPROVED -> {
+                viewerTimeoutJob?.cancel()
                 val keyPair = viewerKeyPair ?: return
                 val aesKey = runCatching {
                     val hostPub = SignalCrypto.decodePublicKey(env.hostPubKey)
@@ -939,6 +1160,7 @@ class StreamController(
             }
 
             SignalTypes.PAIR_REJECTED -> {
+                viewerTimeoutJob?.cancel()
                 disconnectViewerInternal(
                     ViewerStatus.ERROR,
                     env.reason.ifBlank { "Host declined or pairing code expired" }
@@ -946,6 +1168,7 @@ class StreamController(
             }
 
             SignalTypes.HOST_STOPPED -> {
+                viewerTimeoutJob?.cancel()
                 disconnectViewerInternal(
                     ViewerStatus.DISCONNECTED,
                     env.reason.ifBlank { "Host stopped live streaming" }
@@ -964,12 +1187,16 @@ class StreamController(
                         webRtcEngine.handleRemoteOfferAndCreateAnswer(
                             offerSdp = payload.sdp,
                             onAnswerCreated = { answer ->
-                                sendEncryptedToHost(
-                                    DecryptedRtcPayload(kind = "answer", sdp = answer.description)
-                                )
+                                scope.launch {
+                                    sendEncryptedToHost(
+                                        DecryptedRtcPayload(kind = "answer", sdp = answer.description)
+                                    )
+                                }
                             },
                             onError = { err ->
-                                disconnectViewerInternal(ViewerStatus.ERROR, err)
+                                scope.launch {
+                                    disconnectViewerInternal(ViewerStatus.ERROR, err)
+                                }
                             }
                         )
                     }
@@ -984,6 +1211,7 @@ class StreamController(
             }
 
             SignalTypes.ERROR -> {
+                viewerTimeoutJob?.cancel()
                 disconnectViewerInternal(ViewerStatus.ERROR, env.reason)
             }
         }
@@ -996,44 +1224,57 @@ class StreamController(
             turnUser = settings.turnUsername,
             turnCred = settings.turnCredential,
             onIceCandidate = { ice ->
-                sendEncryptedToHost(
-                    DecryptedRtcPayload(
-                        kind = "ice",
-                        sdpMid = ice.sdpMid ?: "",
-                        sdpMLineIndex = ice.sdpMLineIndex,
-                        candidate = ice.sdp
-                    )
-                )
-            },
-            onRemoteVideoTrack = { track ->
-                _viewerState.update {
-                    it.copy(
-                        status = ViewerStatus.STREAMING,
-                        remoteVideoTrack = track
+                scope.launch {
+                    sendEncryptedToHost(
+                        DecryptedRtcPayload(
+                            kind = "ice",
+                            sdpMid = ice.sdpMid ?: "",
+                            sdpMLineIndex = ice.sdpMLineIndex,
+                            candidate = ice.sdp
+                        )
                     )
                 }
-                startViewerStatsTicker()
+            },
+            onRemoteVideoTrack = { track ->
+                scope.launch {
+                    _viewerState.update {
+                        it.copy(
+                            status = ViewerStatus.STREAMING,
+                            remoteVideoTrack = track
+                        )
+                    }
+                    startViewerStatsTicker()
+                }
             },
             onConnectionStateChange = { pcState ->
-                when (pcState) {
-                    PeerConnection.PeerConnectionState.CONNECTED -> {
-                        _viewerState.update { it.copy(status = ViewerStatus.STREAMING) }
-                        startViewerStatsTicker()
-                    }
-                    PeerConnection.PeerConnectionState.FAILED -> {
-                        disconnectViewerInternal(ViewerStatus.ERROR, "WebRTC ICE connection failed")
-                    }
-                    PeerConnection.PeerConnectionState.DISCONNECTED,
-                    PeerConnection.PeerConnectionState.CLOSED -> {
-                        if (_viewerState.value.status == ViewerStatus.STREAMING) {
-                            disconnectViewerInternal(ViewerStatus.DISCONNECTED, "Stream closed")
+                scope.launch {
+                    when (pcState) {
+                        PeerConnection.PeerConnectionState.CONNECTED -> {
+                            _viewerState.update { it.copy(status = ViewerStatus.STREAMING) }
+                            startViewerStatsTicker()
                         }
+                        PeerConnection.PeerConnectionState.FAILED -> {
+                            val hint = if (settings.turnServerUrl.isBlank()) {
+                                "WebRTC ICE connection failed (strict mobile carrier NAT). Try Wi-Fi or add a TURN server in Settings."
+                            } else {
+                                "WebRTC ICE connection failed"
+                            }
+                            disconnectViewerInternal(ViewerStatus.ERROR, hint)
+                        }
+                        PeerConnection.PeerConnectionState.DISCONNECTED,
+                        PeerConnection.PeerConnectionState.CLOSED -> {
+                            if (_viewerState.value.status == ViewerStatus.STREAMING) {
+                                disconnectViewerInternal(ViewerStatus.DISCONNECTED, "Stream closed")
+                            }
+                        }
+                        else -> {}
                     }
-                    else -> {}
                 }
             },
             onError = { err ->
-                disconnectViewerInternal(ViewerStatus.ERROR, err)
+                scope.launch {
+                    disconnectViewerInternal(ViewerStatus.ERROR, err)
+                }
             }
         )
     }
@@ -1042,14 +1283,19 @@ class StreamController(
         val key = viewerAesKey ?: return
         val json = signalingJson.encodeToString(payload)
         val (iv, cipher) = SignalCrypto.encrypt(json, key)
-        viewerSignalClient?.send(
-            SignalingEnvelope(
-                type = SignalTypes.ENCRYPTED_SIGNAL,
-                requestId = viewerRequestId,
-                iv = iv,
-                ciphertext = cipher
-            )
+        val env = SignalingEnvelope(
+            type = SignalTypes.ENCRYPTED_SIGNAL,
+            requestId = viewerRequestId,
+            iv = iv,
+            ciphertext = cipher
         )
+        val mqtt = viewerMqttClient
+        val roomTopic = viewerMqttRoomTopic
+        if (mqtt != null && roomTopic != null) {
+            mqtt.publish("$roomTopic/to_host/$viewerRequestId", env)
+        } else {
+            viewerSignalClient?.send(env)
+        }
     }
 
     private fun startViewerStatsTicker() {
@@ -1070,6 +1316,8 @@ class StreamController(
     }
 
     private fun disconnectViewerInternal(targetStatus: ViewerStatus, message: String) {
+        viewerTimeoutJob?.cancel()
+        viewerTimeoutJob = null
         viewerStatsJob?.cancel()
         viewerStatsJob = null
         val prev = _viewerState.value
@@ -1092,6 +1340,20 @@ class StreamController(
                 )
             }
         }
+        val mqtt = viewerMqttClient
+        val roomTopic = viewerMqttRoomTopic
+        if (mqtt != null && roomTopic != null && viewerRequestId.isNotBlank()) {
+            mqtt.publish(
+                "$roomTopic/to_host/$viewerRequestId",
+                SignalingEnvelope(
+                    type = SignalTypes.VIEWER_DISCONNECTED,
+                    requestId = viewerRequestId
+                )
+            )
+        }
+        mqtt?.disconnect()
+        viewerMqttClient = null
+        viewerMqttRoomTopic = null
         viewerSignalClient?.disconnect()
         viewerSignalClient = null
         webRtcEngine.closeSession()
