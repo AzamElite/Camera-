@@ -1,6 +1,6 @@
 {
   "name": "Elite Camera",
-  "description": "Secure WebRTC remote camera streaming host and viewer with local Wi-Fi and remote WebSocket signaling.",
+  "description": "Secure WebRTC remote camera streaming host and viewer. Download lit_camera.apk for mobile & AAB for Play Console from GitHub Releases or the apk-files branch (app/lit_camera.apk).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
