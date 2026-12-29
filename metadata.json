@@ -1,6 +1,6 @@
 {
   "name": "Elite Camera",
-  "description": "Secure WebRTC remote camera streaming host and viewer. Download lit_camera.apk directly from the app/ folder (app/lit_camera.apk), GitHub Releases, or the direct download link in README.md.",
+  "description": "Secure WebRTC remote camera streaming host and viewer. Download lit_camera.apk directly from the apk/ folder (apk/lit_camera.apk), GitHub Releases, or the direct download link at the bottom of README.md.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

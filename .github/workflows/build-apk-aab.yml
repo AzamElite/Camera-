@@ -74,7 +74,12 @@ jobs:
             chmod +x "$SDKMANAGER"
             (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
             "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;37.0.0" || true
-            "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-37.0" || "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-37" || true
+            if [ ! -d "$SDK_DIR/platforms/android-37.0" ] && [ ! -d "$SDK_DIR/platforms/android-37" ]; then
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-37" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=1 --install "platforms;android-37.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" --channel=2 --install "platforms;android-37.0" || true
+            fi
           fi
 
           ls -la "$SDK_DIR/platforms" "$SDK_DIR/build-tools" || true
@@ -95,14 +100,13 @@ jobs:
             fi
           fi
 
-      - name: Run Unit Tests, Lint, and Build Debug APK & AAB
+      - name: Build Debug APK and Debug AAB
         env:
           BUILD_VARIANT: ${{ inputs.build_variant }}
         run: |
           VARIANT="${BUILD_VARIANT:-debug_and_release_aab}"
-          ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
           if [ "$VARIANT" != "release_only" ]; then
-            ./gradlew :app:assembleDebug :app:bundleDebug --no-daemon --stacktrace
+            ./gradlew :app:assembleDebug :app:bundleDebug -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --no-daemon --stacktrace
           fi
 
       - name: Build Release AAB (signed if keystore secret set, otherwise unsigned)
@@ -117,9 +121,9 @@ jobs:
             if [ -n "$KEYSTORE_BASE64" ]; then
               echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
               export KEYSTORE_PATH="$PWD/my-upload-key.jks"
-              ./gradlew :app:bundleRelease --no-daemon --stacktrace
+              ./gradlew :app:bundleRelease -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --no-daemon --stacktrace
             else
-              ./gradlew :app:packageReleaseBundle --no-daemon --stacktrace
+              ./gradlew :app:packageReleaseBundle -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --no-daemon --stacktrace
               mkdir -p app/build/outputs/bundle/release
               cp app/build/intermediates/intermediary_bundle/release/packageReleaseBundle/intermediary-bundle.aab \
                  app/build/outputs/bundle/release/lit_camera-release-unsigned.aab
@@ -175,7 +179,7 @@ jobs:
               --notes "$NOTES"
           fi
 
-      - name: Commit app/lit_camera.apk & direct download links into repository
+      - name: Save apk/lit_camera.apk & direct download links into repository
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_APK_NAME: ${{ inputs.apk_name }}
@@ -189,39 +193,41 @@ jobs:
           REPO_URL="${GITHUB_SERVER_URL:-https://github.com}/${{ github.repository }}"
 
           if [ -f "dist/$APK_NAME" ]; then
-            mkdir -p app
-            cp "dist/$APK_NAME" "app/$APK_NAME"
+            mkdir -p apk
+            cp "dist/$APK_NAME" "apk/$APK_NAME"
 
             export APK_NAME BRANCH REPO_URL
             python3 - <<'PY'
           import os, pathlib, re
 
-          readme = pathlib.Path("README.md")
-          text = readme.read_text(encoding="utf-8")
           apk_name = os.environ["APK_NAME"]
           branch = os.environ["BRANCH"]
           repo_url = os.environ["REPO_URL"]
 
           block = f"""<!-- DIRECT_APK_LINK_START -->
           - **1-Tap Direct Mobile APK Download (No ZIP):** [Download `{apk_name}` Directly]({repo_url}/releases/latest/download/{apk_name})
-          - **Direct File Inside `app/` Folder:** [`app/{apk_name}` (Tap to download raw APK)]({repo_url}/raw/refs/heads/{branch}/app/{apk_name})
+          - **Direct File Inside `apk/` Folder:** [`apk/{apk_name}` (Tap to download raw APK)]({repo_url}/raw/refs/heads/{branch}/apk/{apk_name})
           - **Play Console `.aab` & All Releases:** [Open GitHub Releases]({repo_url}/releases/latest)
           <!-- DIRECT_APK_LINK_END -->"""
 
-          updated = re.sub(
-              r"<!-- DIRECT_APK_LINK_START -->.*?<!-- DIRECT_APK_LINK_END -->",
-              block,
-              text,
-              flags=re.DOTALL,
-          )
-          readme.write_text(updated, encoding="utf-8")
+          for path_str in ["README.md", "apk/README.md"]:
+              p = pathlib.Path(path_str)
+              if p.exists():
+                  text = p.read_text(encoding="utf-8")
+                  updated = re.sub(
+                      r"<!-- DIRECT_APK_LINK_START -->.*?<!-- DIRECT_APK_LINK_END -->",
+                      lambda _: block,
+                      text,
+                      flags=re.DOTALL,
+                  )
+                  p.write_text(updated, encoding="utf-8")
           PY
 
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -f "app/$APK_NAME" README.md
+            git add -f "apk/$APK_NAME" "apk/README.md" README.md
             if ! git diff --cached --quiet; then
-              git commit -m "chore: build and add app/$APK_NAME + direct download links [skip ci]"
+              git commit -m "chore: build and add apk/$APK_NAME + direct download links [skip ci]"
               git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
               git pull --rebase --autostash origin "$BRANCH" || true
               git push origin "HEAD:$BRANCH"

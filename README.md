@@ -1,10 +1,10 @@
 # Elite Camera (`lit_camera.apk`) — Mobile APK & Setup Guide
 
-> **Direct Mobile APK inside `app/` folder:** `app/lit_camera.apk` (automatically compiled & saved inside the `app/` folder on GitHub after every push).
+> **Direct Mobile APK Folder:** **`apk/lit_camera.apk`** (automatically compiled & saved inside the **`apk/`** folder on GitHub after every push).
 
 ## How to Download `lit_camera.apk` on Your Mobile Phone
-1. **Option 1 (Fastest — 1-Tap Direct Download Link at Bottom):** Scroll to the **Direct Mobile Download** section at the bottom of this page and tap **`Direct Download lit_camera.apk`**. Your phone will download the `.apk` file directly (no ZIP extraction needed).
-2. **Option 2 (From the `app/` Folder on GitHub):** Open the **`app/`** folder above -> tap **`lit_camera.apk`** -> tap **View raw** / **Download** to save it directly on your phone.
+1. **Option 1 (1-Tap Direct Download Link at Bottom):** Scroll to the **Direct Mobile Download (`lit_camera.apk`)** section at the bottom of this page and tap **`Download lit_camera.apk Directly`**. Your phone downloads the `.apk` file immediately (no ZIP extraction needed).
+2. **Option 2 (Inside `apk/` Folder on GitHub):** Open the **`apk/`** folder at the top of this repo -> tap **`lit_camera.apk`** -> tap **View raw** / **Download**.
 3. **Option 3 (GitHub Releases):** Open **Releases -> Latest** and tap **`lit_camera.apk`** (or **`lit_camera-release-unsigned.aab`** for Google Play Console).
 
 ---
@@ -28,6 +28,6 @@
 
 ## Direct Mobile Download (`lit_camera.apk`)
 <!-- DIRECT_APK_LINK_START -->
-- Once the GitHub Actions workflow finishes building, this section automatically updates with your **1-tap direct `lit_camera.apk` download link** and saves the compiled **`app/lit_camera.apk`** file right inside the `app/` folder.
+- Once the GitHub Actions workflow finishes building, this section automatically updates with your **1-tap direct `lit_camera.apk` download link** and saves the compiled **`apk/lit_camera.apk`** file inside the **`apk/`** folder.
 - You can also open **Releases -> Latest** on this repository to download `lit_camera.apk` directly on mobile.
 <!-- DIRECT_APK_LINK_END -->
