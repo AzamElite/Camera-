@@ -387,15 +387,16 @@ class StreamController(
             val chain = MqttWebSocketSignalingClient.resolveBrokerChain(url)
             val mqtt = MqttWebSocketSignalingClient(
                 urls = chain,
-                onReady = {
+                onReady = { connectedUrl ->
                     val activeTopic = activeHostMqttRoomTopic ?: roomTopic
                     remoteHostMqttClient?.subscribe("$activeTopic/to_host/+") {
+                        val hostLabel = connectedUrl.substringAfter("://").substringBefore(":").substringBefore("/")
                         scope.launch {
                             if (_hostState.value.status != HostStatus.IDLE) {
                                 _hostState.update {
                                     it.copy(
                                         status = if (it.connectedViewer != null) HostStatus.STREAMING else HostStatus.WAITING_FOR_VIEWER,
-                                        serverEndpointLabel = "Internet TLS Relay (${chain.first().substringAfter("://").substringBefore(":")})",
+                                        serverEndpointLabel = "Internet TLS Relay ($hostLabel)",
                                         errorMessage = null
                                     )
                                 }
@@ -1017,7 +1018,7 @@ class StreamController(
                 val chain = MqttWebSocketSignalingClient.resolveBrokerChain(targetUrl)
                 val mqtt = MqttWebSocketSignalingClient(
                     urls = chain,
-                    onReady = {
+                    onReady = { _ ->
                         viewerMqttClient?.subscribe("$roomTopic/to_viewer/$viewerRequestId") {
                             viewerMqttClient?.publish(
                                 "$roomTopic/to_host/$viewerRequestId",

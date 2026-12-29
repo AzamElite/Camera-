@@ -54,8 +54,12 @@ class SettingsRepository(private val context: Context) {
     companion object {
         fun normalizeRemoteSignalingUrl(raw: String?): String {
             val trimmed = raw?.trim().orEmpty()
+            val lower = trimmed.lowercase()
             return if (trimmed.isBlank() ||
-                trimmed.contains("elite-camera-signal.example.com", ignoreCase = true)
+                lower.contains("example.com") ||
+                lower.contains("example.org") ||
+                lower.contains("localhost") ||
+                (!lower.startsWith("wss://") && !lower.startsWith("ws://"))
             ) {
                 MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER
             } else {

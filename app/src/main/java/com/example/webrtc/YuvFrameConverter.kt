@@ -73,23 +73,34 @@ object YuvFrameConverter {
         val dstDup = dst.duplicate()
         val rowBytes = ByteArray(width)
 
+        val srcLimit = srcDup.limit()
+        val dstLimit = dstDup.limit()
         for (row in 0 until height) {
             val srcOffset = row * srcRowStride
             val dstOffset = row * dstStride
+            if (srcOffset >= srcLimit || dstOffset >= dstLimit) break
             srcDup.position(srcOffset)
 
             if (srcPixelStride == 1) {
-                srcDup.get(rowBytes, 0, width)
+                val safeCount = minOf(width, srcLimit - srcOffset, dstLimit - dstOffset)
+                if (safeCount <= 0) break
+                srcDup.get(rowBytes, 0, safeCount)
                 dstDup.position(dstOffset)
-                dstDup.put(rowBytes, 0, width)
+                dstDup.put(rowBytes, 0, safeCount)
             } else {
                 var colOffset = srcOffset
+                var copied = 0
                 for (col in 0 until width) {
+                    if (colOffset >= srcLimit) break
                     rowBytes[col] = srcDup.get(colOffset)
                     colOffset += srcPixelStride
+                    copied++
                 }
-                dstDup.position(dstOffset)
-                dstDup.put(rowBytes, 0, width)
+                val safeDstCount = minOf(copied, dstLimit - dstOffset)
+                if (safeDstCount > 0) {
+                    dstDup.position(dstOffset)
+                    dstDup.put(rowBytes, 0, safeDstCount)
+                }
             }
         }
     }

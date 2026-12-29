@@ -354,12 +354,39 @@ fun HostScreen(
                         color = CrimsonAlert.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.5f))
                     ) {
-                        Text(
-                            text = permissionError ?: hostState.errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = CrimsonAlert,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = permissionError ?: hostState.errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CrimsonAlert
+                            )
+                            if (isActive && permissionError.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        copiedNotice = false
+                                        onRegenerateCode()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("retry_host_connection_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.7f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Retry Connection")
+                                }
+                            }
+                        }
                     }
                 }
             }

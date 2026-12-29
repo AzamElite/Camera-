@@ -216,7 +216,7 @@ object MqttCodec {
 
 class MqttWebSocketSignalingClient(
     private val urls: List<String>,
-    private val onReady: () -> Unit,
+    private val onReady: (connectedUrl: String) -> Unit,
     private val onEnvelope: (topic: String, envelope: SignalingEnvelope) -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onError: (String) -> Unit
@@ -225,9 +225,11 @@ class MqttWebSocketSignalingClient(
         private const val TAG = "MqttWssSignal"
         const val DEFAULT_PRIMARY_BROKER = "wss://broker.emqx.io:8084/mqtt"
         const val DEFAULT_FALLBACK_BROKER = "wss://broker.hivemq.com:8884/mqtt"
+        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val MAX_AUTO_RECONNECTS = 4
 
         fun isMqttRelayUrl(url: String): Boolean {
-            val lower = url.trim().lowercase()
+            val lower = url.trim().lowercase().trimEnd('/')
             return lower.endsWith("/mqtt") ||
                 lower.contains("broker.emqx.io") ||
                 lower.contains("broker.hivemq.com") ||
@@ -236,9 +238,13 @@ class MqttWebSocketSignalingClient(
 
         fun resolveBrokerChain(configuredUrl: String): List<String> {
             val trimmed = configuredUrl.trim()
+            val lower = trimmed.lowercase()
             val primary = when {
-                trimmed.isBlank() || trimmed.equals("auto", ignoreCase = true) ||
-                    trimmed.contains("elite-camera-signal.example.com", ignoreCase = true) ->
+                trimmed.isBlank() ||
+                    trimmed.equals("auto", ignoreCase = true) ||
+                    lower.contains("example.com") ||
+                    lower.contains("example.org") ||
+                    (!lower.startsWith("wss://") && !lower.startsWith("ws://")) ->
                     DEFAULT_PRIMARY_BROKER
                 else -> trimmed
             }
@@ -264,6 +270,7 @@ class MqttWebSocketSignalingClient(
     private val packetIdGen = AtomicInteger(1)
     private val closedManually = AtomicBoolean(false)
     private val connackReceived = AtomicBoolean(false)
+    private val reconnectCount = AtomicInteger(0)
     private val subAckCallbacks = ConcurrentHashMap<Int, () -> Unit>()
 
     @Volatile
@@ -271,7 +278,11 @@ class MqttWebSocketSignalingClient(
     @Volatile
     private var pingFuture: ScheduledFuture<*>? = null
     @Volatile
+    private var handshakeTimeoutFuture: ScheduledFuture<*>? = null
+    @Volatile
     private var currentIndex = 0
+    @Volatile
+    private var activeConnectedUrl: String = DEFAULT_PRIMARY_BROKER
     @Volatile
     private var rxBuffer = ByteArray(0)
 
@@ -280,12 +291,18 @@ class MqttWebSocketSignalingClient(
     fun connect() {
         closedManually.set(false)
         currentIndex = 0
+        reconnectCount.set(0)
         connectNext(lastError = null)
     }
 
     private fun connectNext(lastError: String?) {
         if (closedManually.get()) return
+        stopHandshakeTimeout()
         if (currentIndex >= urls.size) {
+            if (reconnectCount.get() in 1..MAX_AUTO_RECONNECTS) {
+                scheduleReconnect(lastError ?: "Internet relay connection interrupted")
+                return
+            }
             onError(lastError ?: "Unable to connect to Internet signaling relay")
             return
         }
@@ -305,9 +322,10 @@ class MqttWebSocketSignalingClient(
         }
 
         Log.d(TAG, "Connecting MQTT WSS relay [$currentIndex]: $url")
-        activeWebSocket = client.newWebSocket(request, object : WebSocketListener() {
+        lateinit var createdSocket: WebSocket
+        createdSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (closedManually.get()) {
+                if (closedManually.get() || webSocket !== activeWebSocket) {
                     webSocket.close(1000, "Closed")
                     return
                 }
@@ -316,38 +334,70 @@ class MqttWebSocketSignalingClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                handleIncomingBytes(webSocket, bytes.toByteArray())
+                if (webSocket !== activeWebSocket) return
+                handleIncomingBytes(webSocket, url, bytes.toByteArray())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                if (!closedManually.get()) {
-                    stopKeepAlive()
-                    if (!connackReceived.get() && currentIndex + 1 < urls.size) {
-                        currentIndex++
-                        connectNext(reason.ifBlank { "Connection closed before handshake" })
-                    } else {
-                        onDisconnected(reason.ifBlank { "Internet relay closed" })
-                    }
+                if (closedManually.get() || webSocket !== activeWebSocket) return
+                activeWebSocket = null
+                stopHandshakeTimeout()
+                stopKeepAlive()
+                val msg = reason.ifBlank { "Connection closed before handshake" }
+                if (!connackReceived.get() && currentIndex + 1 < urls.size) {
+                    currentIndex++
+                    connectNext(msg)
+                } else if (connackReceived.get() && reconnectCount.incrementAndGet() <= MAX_AUTO_RECONNECTS) {
+                    scheduleReconnect(msg)
+                } else {
+                    onDisconnected(reason.ifBlank { "Internet relay closed" })
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.w(TAG, "MQTT WSS failure on $url: ${t.message}")
-                if (closedManually.get()) return
+                if (closedManually.get() || webSocket !== activeWebSocket) return
+                activeWebSocket = null
+                stopHandshakeTimeout()
                 stopKeepAlive()
+                val msg = t.message ?: "Internet relay unreachable"
                 if (!connackReceived.get() && currentIndex + 1 < urls.size) {
                     currentIndex++
-                    connectNext(t.message ?: "Connection failed")
+                    connectNext(msg)
+                } else if (connackReceived.get() && reconnectCount.incrementAndGet() <= MAX_AUTO_RECONNECTS) {
+                    scheduleReconnect(msg)
                 } else {
-                    onError(t.message ?: "Internet relay unreachable")
+                    onError(msg)
                 }
             }
         })
+        activeWebSocket = createdSocket
+        handshakeTimeoutFuture = scheduler.schedule({
+            if (!closedManually.get() && !connackReceived.get() && activeWebSocket === createdSocket) {
+                Log.w(TAG, "MQTT handshake timeout on $url")
+                activeWebSocket = null
+                runCatching { createdSocket.cancel() }
+                currentIndex++
+                connectNext("Connection timeout on ${url.substringAfter("://").substringBefore("/")}")
+            }
+        }, HANDSHAKE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (closedManually.get()) return
+        val attempt = reconnectCount.get()
+        Log.d(TAG, "Scheduling MQTT relay reconnect attempt #$attempt ($reason)")
+        scheduler.schedule({
+            if (!closedManually.get()) {
+                currentIndex = 0
+                connectNext(reason)
+            }
+        }, 2L * attempt.coerceAtLeast(1), TimeUnit.SECONDS)
     }
 
     @Synchronized
-    private fun handleIncomingBytes(webSocket: WebSocket, chunk: ByteArray) {
+    private fun handleIncomingBytes(webSocket: WebSocket, url: String, chunk: ByteArray) {
         val combined = ByteArray(rxBuffer.size + chunk.size)
         System.arraycopy(rxBuffer, 0, combined, 0, rxBuffer.size)
         System.arraycopy(chunk, 0, combined, rxBuffer.size, chunk.size)
@@ -359,10 +409,13 @@ class MqttWebSocketSignalingClient(
             when (packet.type) {
                 MqttCodec.TYPE_CONNACK -> {
                     val rc = MqttCodec.parseConnackReturnCode(packet)
+                    stopHandshakeTimeout()
                     if (rc == 0) {
                         connackReceived.set(true)
+                        reconnectCount.set(0)
+                        activeConnectedUrl = url
                         startKeepAlive(webSocket)
-                        onReady()
+                        onReady(url)
                     } else {
                         onError("Internet relay rejected connection (code $rc)")
                     }
@@ -420,6 +473,7 @@ class MqttWebSocketSignalingClient(
     fun disconnect() {
         closedManually.set(true)
         subAckCallbacks.clear()
+        stopHandshakeTimeout()
         stopKeepAlive()
         val ws = activeWebSocket
         activeWebSocket = null
@@ -443,6 +497,11 @@ class MqttWebSocketSignalingClient(
     private fun stopKeepAlive() {
         pingFuture?.cancel(false)
         pingFuture = null
+    }
+
+    private fun stopHandshakeTimeout() {
+        handshakeTimeoutFuture?.cancel(false)
+        handshakeTimeoutFuture = null
     }
 
     private fun nextPacketId(): Int {

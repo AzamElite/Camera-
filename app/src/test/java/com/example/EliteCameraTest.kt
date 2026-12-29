@@ -264,6 +264,23 @@ class EliteCameraTest {
             MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
             SettingsRepository.normalizeRemoteSignalingUrl("wss://elite-camera-signal.example.com/ws")
         )
+        assertEquals(
+            MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
+            SettingsRepository.normalizeRemoteSignalingUrl("wss://foo.example.org/ws")
+        )
+        assertEquals(
+            MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
+            SettingsRepository.normalizeRemoteSignalingUrl("not-a-url")
+        )
+        assertTrue(MqttWebSocketSignalingClient.isMqttRelayUrl("wss://broker.emqx.io:8084/mqtt/"))
+        val chain = MqttWebSocketSignalingClient.resolveBrokerChain("wss://elite-camera-signal.example.com/ws")
+        assertEquals(
+            listOf(
+                MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
+                MqttWebSocketSignalingClient.DEFAULT_FALLBACK_BROKER
+            ),
+            chain
+        )
         // Topic hash hides raw 6-digit pairing code
         val topic = MqttWebSocketSignalingClient.roomTopicPrefix("123456")
         assertTrue(topic.startsWith("elitecam/v2/"))

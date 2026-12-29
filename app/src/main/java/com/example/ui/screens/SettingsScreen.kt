@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.ConnectionMode
 import com.example.data.model.VideoQualityPreset
 import com.example.data.settings.AppSettings
+import com.example.signaling.MqttWebSocketSignalingClient
 import com.example.ui.components.EliteSectionHeader
 import com.example.ui.components.TransportModeSelector
 import com.example.ui.theme.CobaltPrimary
@@ -167,6 +169,18 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .testTag("settings_remote_url")
                         )
+
+                        if (signalingUrlDraft != MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER) {
+                            TextButton(
+                                onClick = {
+                                    signalingUrlDraft = MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER
+                                    onUpdateRemoteSignalingUrl(MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER)
+                                },
+                                modifier = Modifier.testTag("reset_default_relay_button")
+                            ) {
+                                Text("Use Built-in Internet Relay (broker.emqx.io)")
+                            }
+                        }
 
                         OutlinedTextField(
                             value = portDraft,
