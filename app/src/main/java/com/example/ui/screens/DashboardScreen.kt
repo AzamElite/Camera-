@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -476,7 +477,8 @@ private fun RecentActivityCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
+                val locale = LocalLocale.current.platformLocale
+                val fmt = SimpleDateFormat("MMM d, HH:mm", locale)
                 recent.forEach { entry ->
                     Surface(
                         modifier = Modifier

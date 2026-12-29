@@ -53,6 +53,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.MidnightCard
 import com.example.ui.theme.MidnightCardElevated
 import com.example.ui.theme.OutlineSteel
+import java.util.Locale
 
 @Composable
 fun StatusBadge(
@@ -230,7 +231,7 @@ fun TelemetryGrid(
                 )
                 TelemetryMetricTile(
                     label = "PACKET LOSS",
-                    value = String.format("%.1f%%", telemetry.packetLossPct),
+                    value = String.format(Locale.US, "%.1f%%", telemetry.packetLossPct),
                     sub = "SRTP Link",
                     modifier = Modifier.weight(1f)
                 )

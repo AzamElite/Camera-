@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -204,7 +205,8 @@ private fun HistoryEntryCard(
     entry: ConnectionHistoryEntity,
     onDelete: () -> Unit
 ) {
-    val fmt = remember { SimpleDateFormat("MMM d, yyyy • HH:mm:ss", Locale.getDefault()) }
+    val locale = LocalLocale.current.platformLocale
+    val fmt = remember(locale) { SimpleDateFormat("MMM d, yyyy • HH:mm:ss", locale) }
     val isHost = entry.role.contains("Host", ignoreCase = true)
     val accent = if (isHost) CobaltPrimary else CyanSecondary
 
