@@ -1,0 +1,116 @@
+package com.example.data.settings
+
+import android.content.Context
+import android.os.Build
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.ConnectionMode
+import com.example.data.model.VideoQualityPreset
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "elite_camera_settings"
+)
+
+data class AppSettings(
+    val deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
+    val defaultMode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
+    val remoteSignalingUrl: String = "wss://elite-camera-signal.example.com/ws",
+    val localServerPort: Int = 8443,
+    val stunServerUrl: String = "stun:stun.l.google.com:19302",
+    val turnServerUrl: String = "",
+    val turnUsername: String = "",
+    val turnCredential: String = "",
+    val videoQuality: VideoQualityPreset = VideoQualityPreset.HD_720P_30,
+    val pairingExpirySeconds: Int = 0,
+    val requireHostApproval: Boolean = true,
+    val enableAudioByDefault: Boolean = false
+)
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val DEVICE_NAME = stringPreferencesKey("device_name")
+        val DEFAULT_MODE = stringPreferencesKey("default_mode")
+        val REMOTE_SIGNALING_URL = stringPreferencesKey("remote_signaling_url")
+        val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
+        val STUN_SERVER_URL = stringPreferencesKey("stun_server_url")
+        val TURN_SERVER_URL = stringPreferencesKey("turn_server_url")
+        val TURN_USERNAME = stringPreferencesKey("turn_username")
+        val TURN_CREDENTIAL = stringPreferencesKey("turn_credential")
+        val VIDEO_QUALITY = stringPreferencesKey("video_quality")
+        val PAIRING_EXPIRY_SECONDS = intPreferencesKey("pairing_expiry_seconds")
+        val REQUIRE_HOST_APPROVAL = booleanPreferencesKey("require_host_approval")
+        val ENABLE_AUDIO = booleanPreferencesKey("enable_audio")
+    }
+
+    val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+        val default = AppSettings()
+        AppSettings(
+            deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: default.deviceName,
+            defaultMode = prefs[Keys.DEFAULT_MODE]?.let { name ->
+                ConnectionMode.entries.find { it.name == name }
+            } ?: default.defaultMode,
+            remoteSignalingUrl = prefs[Keys.REMOTE_SIGNALING_URL]?.takeIf { it.isNotBlank() }
+                ?: default.remoteSignalingUrl,
+            localServerPort = prefs[Keys.LOCAL_SERVER_PORT] ?: default.localServerPort,
+            stunServerUrl = prefs[Keys.STUN_SERVER_URL]?.takeIf { it.isNotBlank() }
+                ?: default.stunServerUrl,
+            turnServerUrl = prefs[Keys.TURN_SERVER_URL] ?: default.turnServerUrl,
+            turnUsername = prefs[Keys.TURN_USERNAME] ?: default.turnUsername,
+            turnCredential = prefs[Keys.TURN_CREDENTIAL] ?: default.turnCredential,
+            videoQuality = prefs[Keys.VIDEO_QUALITY]?.let { name ->
+                VideoQualityPreset.entries.find { it.name == name }
+            } ?: default.videoQuality,
+            pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: default.pairingExpirySeconds,
+            requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: default.requireHostApproval,
+            enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: default.enableAudioByDefault
+        )
+    }
+
+    suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        context.settingsDataStore.edit { prefs ->
+            val current = AppSettings(
+                deviceName = prefs[Keys.DEVICE_NAME] ?: AppSettings().deviceName,
+                defaultMode = prefs[Keys.DEFAULT_MODE]?.let { n ->
+                    ConnectionMode.entries.find { it.name == n }
+                } ?: ConnectionMode.LOCAL_WIFI,
+                remoteSignalingUrl = prefs[Keys.REMOTE_SIGNALING_URL] ?: AppSettings().remoteSignalingUrl,
+                localServerPort = prefs[Keys.LOCAL_SERVER_PORT] ?: 8443,
+                stunServerUrl = prefs[Keys.STUN_SERVER_URL] ?: AppSettings().stunServerUrl,
+                turnServerUrl = prefs[Keys.TURN_SERVER_URL] ?: "",
+                turnUsername = prefs[Keys.TURN_USERNAME] ?: "",
+                turnCredential = prefs[Keys.TURN_CREDENTIAL] ?: "",
+                videoQuality = prefs[Keys.VIDEO_QUALITY]?.let { n ->
+                    VideoQualityPreset.entries.find { it.name == n }
+                } ?: VideoQualityPreset.HD_720P_30,
+                pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: 0,
+                requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: true,
+                enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: false
+            )
+            val updated = transform(current)
+            prefs[Keys.DEVICE_NAME] = updated.deviceName
+            prefs[Keys.DEFAULT_MODE] = updated.defaultMode.name
+            prefs[Keys.REMOTE_SIGNALING_URL] = updated.remoteSignalingUrl
+            prefs[Keys.LOCAL_SERVER_PORT] = updated.localServerPort.coerceIn(1024, 65535)
+            prefs[Keys.STUN_SERVER_URL] = updated.stunServerUrl
+            prefs[Keys.TURN_SERVER_URL] = updated.turnServerUrl
+            prefs[Keys.TURN_USERNAME] = updated.turnUsername
+            prefs[Keys.TURN_CREDENTIAL] = updated.turnCredential
+            prefs[Keys.VIDEO_QUALITY] = updated.videoQuality.name
+            prefs[Keys.PAIRING_EXPIRY_SECONDS] = if (updated.pairingExpirySeconds <= 0) {
+                0
+            } else {
+                updated.pairingExpirySeconds.coerceIn(30, 600)
+            }
+            prefs[Keys.REQUIRE_HOST_APPROVAL] = updated.requireHostApproval
+            prefs[Keys.ENABLE_AUDIO] = updated.enableAudioByDefault
+        }
+    }
+}

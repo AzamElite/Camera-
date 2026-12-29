@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Elite Camera</string>
+    <string name="channel_streaming_name">Camera Streaming</string>
+    <string name="channel_streaming_desc">Persistent notification while live camera streaming is active</string>
+    <string name="notif_streaming_title">Elite Camera Host Active</string>
+    <string name="notif_streaming_text_waiting">Waiting for approved viewer • Code %1$s</string>
+    <string name="notif_streaming_text_connected">Streaming encrypted live video to %1$s</string>
+    <string name="notif_action_stop">Stop Streaming</string>
+</resources>

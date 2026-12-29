@@ -1,0 +1,1108 @@
+package com.example.service
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.core.content.ContextCompat
+import com.example.data.local.ConnectionHistoryEntity
+import com.example.data.local.ConnectionHistoryRepository
+import com.example.data.model.CameraLensFacing
+import com.example.data.model.ConnectedViewerInfo
+import com.example.data.model.ConnectionMode
+import com.example.data.model.DiscoveredHost
+import com.example.data.model.HostStatus
+import com.example.data.model.PairingCodeState
+import com.example.data.model.PendingViewerRequest
+import com.example.data.model.SessionRole
+import com.example.data.model.StreamTelemetry
+import com.example.data.model.ViewerStatus
+import com.example.data.settings.AppSettings
+import com.example.data.settings.SettingsRepository
+import com.example.security.PairingCodeGenerator
+import com.example.security.SignalCrypto
+import com.example.signaling.DecryptedRtcPayload
+import com.example.signaling.LocalNsdHelper
+import com.example.signaling.LocalWebSocketSignalingServer
+import com.example.signaling.SignalTypes
+import com.example.signaling.SignalingClient
+import com.example.signaling.SignalingEnvelope
+import com.example.signaling.signalingJson
+import com.example.webrtc.WebRtcEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import org.webrtc.PeerConnection
+import org.webrtc.VideoTrack
+import java.security.KeyPair
+
+data class HostSessionState(
+    val status: HostStatus = HostStatus.IDLE,
+    val mode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
+    val lensFacing: CameraLensFacing = CameraLensFacing.BACK,
+    val audioEnabled: Boolean = false,
+    val pairingCode: PairingCodeState = PairingCodeState(),
+    val localIpAddress: String? = null,
+    val localPort: Int = 8443,
+    val serverEndpointLabel: String = "",
+    val pendingRequest: PendingViewerRequest? = null,
+    val connectedViewer: ConnectedViewerInfo? = null,
+    val telemetry: StreamTelemetry = StreamTelemetry(),
+    val errorMessage: String? = null,
+    val sessionStartedAtMs: Long = 0L
+)
+
+data class ViewerSessionState(
+    val status: ViewerStatus = ViewerStatus.IDLE,
+    val mode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
+    val pairingCodeInput: String = "",
+    val manualHostAddress: String = "",
+    val discoveredHosts: List<DiscoveredHost> = emptyList(),
+    val connectedHostName: String = "",
+    val telemetry: StreamTelemetry = StreamTelemetry(),
+    val remoteVideoTrack: VideoTrack? = null,
+    val errorMessage: String? = null,
+    val connectedAtMs: Long = 0L
+)
+
+class StreamController(
+    private val context: Context,
+    private val settingsRepository: SettingsRepository,
+    private val historyRepository: ConnectionHistoryRepository,
+    private val nsdHelper: LocalNsdHelper,
+    val webRtcEngine: WebRtcEngine
+) {
+    companion object {
+        private const val TAG = "StreamController"
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _hostState = MutableStateFlow(HostSessionState())
+    val hostState: StateFlow<HostSessionState> = _hostState.asStateFlow()
+
+    private val _viewerState = MutableStateFlow(ViewerSessionState())
+    val viewerState: StateFlow<ViewerSessionState> = _viewerState.asStateFlow()
+
+    private val _previewSurfaceProvider = MutableStateFlow<Preview.SurfaceProvider?>(null)
+    val previewSurfaceProvider: StateFlow<Preview.SurfaceProvider?> =
+        _previewSurfaceProvider.asStateFlow()
+
+    private var localServer: LocalWebSocketSignalingServer? = null
+    private var remoteHostSignalClient: SignalingClient? = null
+    private var viewerSignalClient: SignalingClient? = null
+
+    private var hostTickerJob: Job? = null
+    private var viewerStatsJob: Job? = null
+    private var nsdCollectorJob: Job? = null
+
+    private var hostId: String = SignalCrypto.randomSessionId().take(12)
+    private var activeViewerRequestId: String? = null
+    private var hostAesKey: ByteArray? = null
+    private var hostRemoteKeyPair: KeyPair? = null
+    private var pendingViewerPubKeys = mutableMapOf<String, String>()
+    private var pendingViewerRequests = mutableMapOf<String, PendingViewerRequest>()
+
+    private var viewerKeyPair: KeyPair? = null
+    private var viewerAesKey: ByteArray? = null
+    private var viewerRequestId: String = ""
+    private var viewerConnectedHostLabel: String = ""
+    private var viewerEndpointUsed: String = ""
+
+    private var cachedSettings: AppSettings = AppSettings()
+
+    init {
+        scope.launch {
+            settingsRepository.settings.collect { settings ->
+                cachedSettings = settings
+                if (_hostState.value.status == HostStatus.IDLE) {
+                    _hostState.update {
+                        it.copy(
+                            mode = settings.defaultMode,
+                            localPort = settings.localServerPort
+                        )
+                    }
+                }
+                if (_viewerState.value.status == ViewerStatus.IDLE) {
+                    _viewerState.update { it.copy(mode = settings.defaultMode) }
+                }
+            }
+        }
+        nsdCollectorJob = scope.launch {
+            nsdHelper.discoveredHosts.collect { hosts ->
+                _viewerState.update { it.copy(discoveredHosts = hosts) }
+            }
+        }
+    }
+
+    fun attachPreviewSurfaceProvider(provider: Preview.SurfaceProvider?) {
+        _previewSurfaceProvider.value = provider
+    }
+
+    fun requestStartHost(
+        mode: ConnectionMode,
+        lensFacing: CameraLensFacing,
+        audioEnabled: Boolean
+    ) {
+        scope.launch {
+            val settings = settingsRepository.settings.first()
+            cachedSettings = settings
+            val hasMicPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val effectiveAudio = audioEnabled && hasMicPermission
+
+            _hostState.update {
+                it.copy(
+                    status = HostStatus.STARTING,
+                    mode = mode,
+                    lensFacing = lensFacing,
+                    audioEnabled = effectiveAudio,
+                    errorMessage = null,
+                    pendingRequest = null,
+                    connectedViewer = null,
+                    telemetry = StreamTelemetry()
+                )
+            }
+
+            val intent = Intent(context, CameraStreamService::class.java).apply {
+                action = CameraStreamService.ACTION_START_HOST
+                putExtra(CameraStreamService.EXTRA_INCLUDE_AUDIO, effectiveAudio)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    fun requestStopHost() {
+        val intent = Intent(context, CameraStreamService::class.java).apply {
+            action = CameraStreamService.ACTION_STOP_HOST
+        }
+        context.startService(intent)
+        // Also immediately tear down state in case service hasn't bound yet
+        teardownHostInternal(statusReason = "Stopped by Host")
+    }
+
+    fun switchHostCameraLens() {
+        val current = _hostState.value
+        val next = if (current.lensFacing == CameraLensFacing.BACK) {
+            CameraLensFacing.FRONT
+        } else {
+            CameraLensFacing.BACK
+        }
+        _hostState.update { it.copy(lensFacing = next) }
+        val intent = Intent(context, CameraStreamService::class.java).apply {
+            action = CameraStreamService.ACTION_SWITCH_CAMERA
+        }
+        context.startService(intent)
+    }
+
+    fun toggleHostAudio(enabled: Boolean) {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val effective = enabled && hasMic
+        _hostState.update { it.copy(audioEnabled = effective) }
+        webRtcEngine.setAudioMuted(!effective)
+    }
+
+    fun regeneratePairingCode() {
+        if (_hostState.value.status == HostStatus.IDLE) return
+        val settings = cachedSettings
+        val code = PairingCodeGenerator.generateSixDigitCode()
+        val expiresAt = if (settings.pairingExpirySeconds > 0) {
+            System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
+        } else {
+            Long.MAX_VALUE
+        }
+
+        _hostState.update {
+            it.copy(
+                pairingCode = PairingCodeState(
+                    code = code,
+                    expiresAtMs = expiresAt,
+                    remainingSeconds = settings.pairingExpirySeconds,
+                    isExpired = false
+                ),
+                errorMessage = null
+            )
+        }
+
+        if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
+            localServer?.updatePairingCode(code, expiresAt)
+        } else {
+            hostRemoteKeyPair = SignalCrypto.generateEphemeralKeyPair()
+            remoteHostSignalClient?.send(
+                SignalingEnvelope(
+                    type = SignalTypes.REGISTER_HOST,
+                    hostId = hostId,
+                    hostName = settings.deviceName,
+                    code = code,
+                    ttlSeconds = settings.pairingExpirySeconds,
+                    requireApproval = settings.requireHostApproval,
+                    hostPubKey = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
+                )
+            )
+        }
+    }
+
+    internal fun onServiceHostStarted() {
+        val state = _hostState.value
+        val settings = cachedSettings
+        val code = PairingCodeGenerator.generateSixDigitCode()
+        val expiresAt = if (settings.pairingExpirySeconds > 0) {
+            System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
+        } else {
+            Long.MAX_VALUE
+        }
+
+        if (state.mode == ConnectionMode.LOCAL_WIFI) {
+            startLocalSignalingServer(settings, code, expiresAt)
+        } else {
+            startRemoteHostSignaling(settings, code, expiresAt)
+        }
+        startHostTicker()
+    }
+
+    private fun startLocalSignalingServer(
+        settings: AppSettings,
+        code: String,
+        expiresAt: Long
+    ) {
+        stopSignalingTransports()
+        val localIp = nsdHelper.getLocalIpv4Address()
+        val port = settings.localServerPort
+
+        val server = LocalWebSocketSignalingServer(
+            port = port,
+            hostName = settings.deviceName,
+            requireApproval = settings.requireHostApproval,
+            onServerReady = { boundPort ->
+                val nsdName = "EliteCam-${hostId.take(4)}"
+                nsdHelper.registerHostService(nsdName, boundPort)
+                val endpoint = if (localIp != null) "ws://$localIp:$boundPort" else "Port $boundPort (Local Wi-Fi)"
+                _hostState.update {
+                    it.copy(
+                        status = HostStatus.WAITING_FOR_VIEWER,
+                        localIpAddress = localIp,
+                        localPort = boundPort,
+                        serverEndpointLabel = endpoint,
+                        pairingCode = PairingCodeState(
+                            code = code,
+                            expiresAtMs = expiresAt,
+                            remainingSeconds = settings.pairingExpirySeconds,
+                            isExpired = false
+                        )
+                    )
+                }
+            },
+            onPendingViewerRequest = { req, viewerPubKey ->
+                pendingViewerRequests[req.requestId] = req
+                pendingViewerPubKeys[req.requestId] = viewerPubKey
+                _hostState.update {
+                    it.copy(
+                        status = HostStatus.APPROVAL_PENDING,
+                        pendingRequest = req
+                    )
+                }
+            },
+            onAutoApprovedViewer = { req, viewerPubKey ->
+                pendingViewerRequests[req.requestId] = req
+                pendingViewerPubKeys[req.requestId] = viewerPubKey
+                beginHostWebRtcForViewer(req, viewerPubKey)
+            },
+            onEncryptedSignalReceived = { reqId, iv, ciphertext ->
+                handleEncryptedSignalFromViewer(reqId, iv, ciphertext)
+            },
+            onViewerDisconnected = { reqId ->
+                if (reqId == activeViewerRequestId) {
+                    handleActiveViewerDropped("Viewer disconnected")
+                }
+            },
+            onServerError = { err ->
+                _hostState.update {
+                    it.copy(status = HostStatus.ERROR, errorMessage = err)
+                }
+            }
+        )
+        server.updatePairingCode(code, expiresAt)
+        localServer = server
+        runCatching { server.start() }.onFailure { ex ->
+            _hostState.update {
+                it.copy(
+                    status = HostStatus.ERROR,
+                    errorMessage = ex.message ?: "Failed to bind port $port"
+                )
+            }
+        }
+    }
+
+    private fun startRemoteHostSignaling(
+        settings: AppSettings,
+        code: String,
+        expiresAt: Long
+    ) {
+        stopSignalingTransports()
+        hostRemoteKeyPair = SignalCrypto.generateEphemeralKeyPair()
+        val url = settings.remoteSignalingUrl.trim()
+
+        val client = SignalingClient(
+            onConnected = {
+                remoteHostSignalClient?.send(
+                    SignalingEnvelope(
+                        type = SignalTypes.REGISTER_HOST,
+                        hostId = hostId,
+                        hostName = settings.deviceName,
+                        code = code,
+                        ttlSeconds = settings.pairingExpirySeconds,
+                        requireApproval = settings.requireHostApproval,
+                        hostPubKey = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
+                    )
+                )
+            },
+            onMessage = { env -> handleRemoteHostMessage(env) },
+            onClosed = { reason ->
+                if (_hostState.value.status != HostStatus.IDLE) {
+                    _hostState.update {
+                        it.copy(status = HostStatus.ERROR, errorMessage = reason)
+                    }
+                }
+            },
+            onFailure = { err ->
+                if (_hostState.value.status != HostStatus.IDLE) {
+                    _hostState.update {
+                        it.copy(
+                            status = HostStatus.ERROR,
+                            errorMessage = "Remote signaling unreachable: $err"
+                        )
+                    }
+                }
+            }
+        )
+        remoteHostSignalClient = client
+        _hostState.update {
+            it.copy(
+                serverEndpointLabel = url,
+                pairingCode = PairingCodeState(
+                    code = code,
+                    expiresAtMs = expiresAt,
+                    remainingSeconds = settings.pairingExpirySeconds,
+                    isExpired = false
+                )
+            )
+        }
+        client.connect(url)
+    }
+
+    private fun handleRemoteHostMessage(env: SignalingEnvelope) {
+        when (env.type) {
+            SignalTypes.HOST_REGISTERED -> {
+                _hostState.update {
+                    it.copy(
+                        status = HostStatus.WAITING_FOR_VIEWER,
+                        pairingCode = it.pairingCode.copy(
+                            code = env.code.ifBlank { it.pairingCode.code },
+                            expiresAtMs = if (env.expiresAtMs > 0) env.expiresAtMs else it.pairingCode.expiresAtMs,
+                            isExpired = false
+                        )
+                    )
+                }
+            }
+
+            SignalTypes.INCOMING_PAIR_REQUEST -> {
+                val codeState = _hostState.value.pairingCode
+                val hasLimit = codeState.expiresAtMs > 0L && codeState.expiresAtMs != Long.MAX_VALUE
+                if (codeState.isExpired || (hasLimit && System.currentTimeMillis() > codeState.expiresAtMs)) {
+                    remoteHostSignalClient?.send(
+                        SignalingEnvelope(
+                            type = SignalTypes.REJECT_VIEWER,
+                            requestId = env.requestId,
+                            reason = "Pairing code expired"
+                        )
+                    )
+                    return
+                }
+                val req = PendingViewerRequest(
+                    requestId = env.requestId,
+                    viewerName = env.viewerName.ifBlank { "Remote Viewer" },
+                    deviceModel = env.deviceModel.ifBlank { "Android" },
+                    endpointLabel = "Remote WSS Relay",
+                    requestedAtMs = System.currentTimeMillis()
+                )
+                pendingViewerRequests[req.requestId] = req
+                pendingViewerPubKeys[req.requestId] = env.viewerPubKey
+                if (cachedSettings.requireHostApproval) {
+                    _hostState.update {
+                        it.copy(status = HostStatus.APPROVAL_PENDING, pendingRequest = req)
+                    }
+                } else {
+                    approvePendingViewer(req.requestId)
+                }
+            }
+
+            SignalTypes.ENCRYPTED_SIGNAL -> {
+                handleEncryptedSignalFromViewer(env.requestId, env.iv, env.ciphertext)
+            }
+
+            SignalTypes.VIEWER_DISCONNECTED -> {
+                if (env.requestId == activeViewerRequestId) {
+                    handleActiveViewerDropped("Viewer disconnected")
+                }
+            }
+
+            SignalTypes.ERROR -> {
+                _hostState.update {
+                    it.copy(status = HostStatus.ERROR, errorMessage = env.reason)
+                }
+            }
+        }
+    }
+
+    fun approvePendingViewer(requestId: String) {
+        val req = pendingViewerRequests[requestId] ?: return
+        val viewerPubKey = pendingViewerPubKeys[requestId] ?: return
+        if (_hostState.value.pairingCode.isExpired) {
+            rejectPendingViewer(requestId, "Pairing code expired")
+            return
+        }
+
+        if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
+            localServer?.approveViewer(requestId)
+        } else {
+            val pubKeyB64 = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
+            remoteHostSignalClient?.send(
+                SignalingEnvelope(
+                    type = SignalTypes.APPROVE_VIEWER,
+                    requestId = requestId,
+                    hostId = hostId,
+                    hostName = cachedSettings.deviceName,
+                    hostPubKey = pubKeyB64
+                )
+            )
+        }
+        beginHostWebRtcForViewer(req, viewerPubKey)
+    }
+
+    fun rejectPendingViewer(requestId: String, reason: String = "Host declined request") {
+        pendingViewerRequests.remove(requestId)
+        pendingViewerPubKeys.remove(requestId)
+        if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
+            localServer?.rejectViewer(requestId, reason)
+        } else {
+            remoteHostSignalClient?.send(
+                SignalingEnvelope(
+                    type = SignalTypes.REJECT_VIEWER,
+                    requestId = requestId,
+                    reason = reason
+                )
+            )
+        }
+        _hostState.update {
+            it.copy(
+                pendingRequest = null,
+                status = if (it.connectedViewer != null) HostStatus.STREAMING else HostStatus.WAITING_FOR_VIEWER
+            )
+        }
+    }
+
+    private fun beginHostWebRtcForViewer(req: PendingViewerRequest, viewerPubKeyB64: String) {
+        val code = _hostState.value.pairingCode.code
+        val keyPair = if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
+            localServer?.getHostKeyPair()
+        } else {
+            hostRemoteKeyPair
+        } ?: return
+
+        val aesKey = runCatching {
+            val remotePub = SignalCrypto.decodePublicKey(viewerPubKeyB64)
+            SignalCrypto.deriveSharedAesKey(keyPair, remotePub, code)
+        }.getOrNull() ?: return
+
+        activeViewerRequestId = req.requestId
+        hostAesKey = aesKey
+        val now = System.currentTimeMillis()
+        _hostState.update {
+            it.copy(
+                status = HostStatus.STREAMING,
+                pendingRequest = null,
+                connectedViewer = ConnectedViewerInfo(
+                    viewerId = req.requestId,
+                    viewerName = req.viewerName,
+                    deviceModel = req.deviceModel,
+                    endpointLabel = req.endpointLabel,
+                    connectedAtMs = now,
+                    isEncryptedDtls = true
+                ),
+                sessionStartedAtMs = now
+            )
+        }
+
+        val settings = cachedSettings
+        webRtcEngine.startHostSession(
+            stunUrl = settings.stunServerUrl,
+            turnUrl = settings.turnServerUrl,
+            turnUser = settings.turnUsername,
+            turnCred = settings.turnCredential,
+            quality = settings.videoQuality,
+            includeAudio = _hostState.value.audioEnabled,
+            onIceCandidate = { ice ->
+                sendEncryptedToViewer(
+                    req.requestId,
+                    DecryptedRtcPayload(
+                        kind = "ice",
+                        sdpMid = ice.sdpMid ?: "",
+                        sdpMLineIndex = ice.sdpMLineIndex,
+                        candidate = ice.sdp
+                    )
+                )
+            },
+            onOfferCreated = { offer ->
+                sendEncryptedToViewer(
+                    req.requestId,
+                    DecryptedRtcPayload(kind = "offer", sdp = offer.description)
+                )
+            },
+            onConnectionStateChange = { pcState ->
+                if (pcState == PeerConnection.PeerConnectionState.DISCONNECTED ||
+                    pcState == PeerConnection.PeerConnectionState.FAILED ||
+                    pcState == PeerConnection.PeerConnectionState.CLOSED
+                ) {
+                    if (activeViewerRequestId == req.requestId) {
+                        handleActiveViewerDropped("WebRTC connection ${pcState.name.lowercase()}")
+                    }
+                }
+            },
+            onError = { err ->
+                _hostState.update { it.copy(errorMessage = err) }
+            }
+        )
+    }
+
+    private fun sendEncryptedToViewer(requestId: String, payload: DecryptedRtcPayload) {
+        val key = hostAesKey ?: return
+        val json = signalingJson.encodeToString(payload)
+        val (iv, cipher) = SignalCrypto.encrypt(json, key)
+        if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
+            localServer?.sendEncryptedSignal(requestId, iv, cipher)
+        } else {
+            remoteHostSignalClient?.send(
+                SignalingEnvelope(
+                    type = SignalTypes.ENCRYPTED_SIGNAL,
+                    requestId = requestId,
+                    iv = iv,
+                    ciphertext = cipher
+                )
+            )
+        }
+    }
+
+    private fun handleEncryptedSignalFromViewer(requestId: String, iv: String, ciphertext: String) {
+        if (requestId != activeViewerRequestId) return
+        val key = hostAesKey ?: return
+        val payload = runCatching {
+            val plain = SignalCrypto.decrypt(iv, ciphertext, key)
+            signalingJson.decodeFromString<DecryptedRtcPayload>(plain)
+        }.getOrNull() ?: return
+
+        when (payload.kind) {
+            "answer" -> webRtcEngine.handleRemoteAnswer(payload.sdp) { err ->
+                _hostState.update { it.copy(errorMessage = err) }
+            }
+            "ice" -> webRtcEngine.addIceCandidate(
+                payload.sdpMid,
+                payload.sdpMLineIndex,
+                payload.candidate
+            )
+        }
+    }
+
+    private fun handleActiveViewerDropped(reason: String) {
+        val current = _hostState.value
+        val viewer = current.connectedViewer
+        if (viewer != null) {
+            val durationSec = ((System.currentTimeMillis() - current.sessionStartedAtMs) / 1000L)
+                .coerceAtLeast(1L)
+            scope.launch {
+                historyRepository.recordSession(
+                    ConnectionHistoryEntity(
+                        role = SessionRole.HOST.label,
+                        peerName = viewer.viewerName,
+                        transportMode = current.mode.label,
+                        pairingCodeMasked = PairingCodeGenerator.maskCode(current.pairingCode.code),
+                        endpointSummary = viewer.endpointLabel,
+                        statusOutcome = reason,
+                        durationSeconds = durationSec,
+                        avgBitrateKbps = current.telemetry.bitrateKbps,
+                        avgLatencyMs = current.telemetry.latencyMs
+                    )
+                )
+            }
+        }
+        activeViewerRequestId = null
+        hostAesKey = null
+        webRtcEngine.closeSession()
+        if (_hostState.value.status != HostStatus.IDLE) {
+            _hostState.update {
+                it.copy(
+                    status = HostStatus.WAITING_FOR_VIEWER,
+                    connectedViewer = null,
+                    telemetry = StreamTelemetry()
+                )
+            }
+        }
+    }
+
+    internal fun pushCameraFrame(imageProxy: ImageProxy) {
+        if (_hostState.value.status == HostStatus.STREAMING) {
+            webRtcEngine.pushCameraXFrame(imageProxy)
+        }
+    }
+
+    private fun startHostTicker() {
+        hostTickerJob?.cancel()
+        hostTickerJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                val state = _hostState.value
+                if (state.status == HostStatus.IDLE) break
+
+                val now = System.currentTimeMillis()
+                val hasTimeLimit = state.pairingCode.expiresAtMs > 0L &&
+                    state.pairingCode.expiresAtMs != Long.MAX_VALUE
+
+                if (hasTimeLimit) {
+                    val remaining = ((state.pairingCode.expiresAtMs - now) / 1000L).toInt().coerceAtLeast(0)
+                    val expiredNow = remaining <= 0 && !state.pairingCode.isExpired
+
+                    if (expiredNow) {
+                        localServer?.invalidatePairingCode()
+                        val pending = state.pendingRequest
+                        if (pending != null) {
+                            rejectPendingViewer(pending.requestId, "Pairing code expired")
+                        }
+                        _hostState.update {
+                            it.copy(
+                                pairingCode = it.pairingCode.copy(remainingSeconds = 0, isExpired = true)
+                            )
+                        }
+                    } else if (!state.pairingCode.isExpired) {
+                        _hostState.update {
+                            it.copy(
+                                pairingCode = it.pairingCode.copy(remainingSeconds = remaining)
+                            )
+                        }
+                    }
+                }
+
+                if (state.status == HostStatus.STREAMING) {
+                    webRtcEngine.sampleStats(isHost = true) { stats ->
+                        _hostState.update { it.copy(telemetry = stats) }
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun teardownHostInternal(statusReason: String = "Stopped") {
+        hostTickerJob?.cancel()
+        hostTickerJob = null
+        val current = _hostState.value
+        val viewer = current.connectedViewer
+        if (viewer != null) {
+            val durationSec = ((System.currentTimeMillis() - current.sessionStartedAtMs) / 1000L)
+                .coerceAtLeast(1L)
+            scope.launch {
+                historyRepository.recordSession(
+                    ConnectionHistoryEntity(
+                        role = SessionRole.HOST.label,
+                        peerName = viewer.viewerName,
+                        transportMode = current.mode.label,
+                        pairingCodeMasked = PairingCodeGenerator.maskCode(current.pairingCode.code),
+                        endpointSummary = viewer.endpointLabel,
+                        statusOutcome = statusReason,
+                        durationSeconds = durationSec,
+                        avgBitrateKbps = current.telemetry.bitrateKbps,
+                        avgLatencyMs = current.telemetry.latencyMs
+                    )
+                )
+            }
+        }
+
+        localServer?.invalidatePairingCode()
+        localServer?.notifyHostStopped()
+        remoteHostSignalClient?.send(
+            SignalingEnvelope(type = SignalTypes.HOST_STOPPED, hostId = hostId)
+        )
+        stopSignalingTransports()
+        webRtcEngine.closeSession()
+        activeViewerRequestId = null
+        hostAesKey = null
+        pendingViewerRequests.clear()
+        pendingViewerPubKeys.clear()
+        _hostState.update {
+            HostSessionState(
+                mode = cachedSettings.defaultMode,
+                localPort = cachedSettings.localServerPort
+            )
+        }
+    }
+
+    private fun stopSignalingTransports() {
+        nsdHelper.unregisterHostService()
+        runCatching { localServer?.stop(500) }
+        localServer = null
+        remoteHostSignalClient?.disconnect()
+        remoteHostSignalClient = null
+    }
+
+    // ==================== VIEWER MODE ====================
+
+    fun startViewerDiscovery() {
+        nsdHelper.startDiscovery()
+    }
+
+    fun stopViewerDiscovery() {
+        nsdHelper.stopDiscovery()
+    }
+
+    fun updateViewerCodeInput(code: String) {
+        val filtered = code.filter { it.isDigit() }.take(6)
+        _viewerState.update { it.copy(pairingCodeInput = filtered, errorMessage = null) }
+    }
+
+    fun updateViewerMode(mode: ConnectionMode) {
+        _viewerState.update { it.copy(mode = mode, errorMessage = null) }
+        if (mode == ConnectionMode.LOCAL_WIFI) {
+            nsdHelper.startDiscovery()
+        } else {
+            nsdHelper.stopDiscovery()
+        }
+    }
+
+    fun updateManualHostAddress(address: String) {
+        _viewerState.update { it.copy(manualHostAddress = address, errorMessage = null) }
+    }
+
+    fun connectViewer(selectedHost: DiscoveredHost? = null) {
+        val state = _viewerState.value
+        val code = state.pairingCodeInput.trim()
+        if (!PairingCodeGenerator.isValidFormat(code)) {
+            _viewerState.update {
+                it.copy(errorMessage = "Enter a valid 6-digit pairing code.")
+            }
+            return
+        }
+
+        scope.launch {
+            val settings = settingsRepository.settings.first()
+            cachedSettings = settings
+            viewerKeyPair = SignalCrypto.generateEphemeralKeyPair()
+            viewerAesKey = null
+            viewerRequestId = SignalCrypto.randomSessionId()
+
+            val targetUrl = when (state.mode) {
+                ConnectionMode.LOCAL_WIFI -> {
+                    val manual = state.manualHostAddress.trim()
+                    when {
+                        selectedHost != null -> "ws://${selectedHost.hostAddress}:${selectedHost.port}"
+                        manual.isNotBlank() -> {
+                            when {
+                                manual.startsWith("ws://") || manual.startsWith("wss://") -> manual
+                                manual.contains(":") -> "ws://$manual"
+                                else -> "ws://$manual:${settings.localServerPort}"
+                            }
+                        }
+                        state.discoveredHosts.isNotEmpty() -> {
+                            val firstHost = state.discoveredHosts.first()
+                            "ws://${firstHost.hostAddress}:${firstHost.port}"
+                        }
+                        else -> {
+                            _viewerState.update {
+                                it.copy(
+                                    status = ViewerStatus.ERROR,
+                                    errorMessage = "No Camera Host found on local Wi-Fi. Tap Refresh or enter Host IP."
+                                )
+                            }
+                            return@launch
+                        }
+                    }
+                }
+                ConnectionMode.REMOTE_RELAY -> settings.remoteSignalingUrl.trim()
+            }
+
+            viewerEndpointUsed = targetUrl
+            _viewerState.update {
+                it.copy(
+                    status = ViewerStatus.CONNECTING,
+                    errorMessage = null,
+                    remoteVideoTrack = null,
+                    telemetry = StreamTelemetry()
+                )
+            }
+
+            val client = SignalingClient(
+                onConnected = {
+                    if (state.mode == ConnectionMode.REMOTE_RELAY) {
+                        viewerSignalClient?.send(
+                            SignalingEnvelope(
+                                type = SignalTypes.JOIN_ROOM,
+                                requestId = viewerRequestId,
+                                code = code,
+                                viewerName = settings.deviceName,
+                                deviceModel = Build.MODEL,
+                                viewerPubKey = SignalCrypto.encodePublicKey(viewerKeyPair!!.public)
+                            )
+                        )
+                        _viewerState.update { it.copy(status = ViewerStatus.AWAITING_APPROVAL) }
+                    }
+                },
+                onMessage = { env -> handleViewerSignalMessage(env, code, settings) },
+                onClosed = { reason ->
+                    if (_viewerState.value.status == ViewerStatus.STREAMING ||
+                        _viewerState.value.status == ViewerStatus.CONNECTING ||
+                        _viewerState.value.status == ViewerStatus.AWAITING_APPROVAL
+                    ) {
+                        disconnectViewerInternal(ViewerStatus.DISCONNECTED, reason)
+                    }
+                },
+                onFailure = { err ->
+                    disconnectViewerInternal(ViewerStatus.ERROR, err)
+                }
+            )
+            viewerSignalClient = client
+            client.connect(targetUrl)
+        }
+    }
+
+    private fun handleViewerSignalMessage(
+        env: SignalingEnvelope,
+        code: String,
+        settings: AppSettings
+    ) {
+        when (env.type) {
+            SignalTypes.SERVER_HELLO -> {
+                val proof = SignalCrypto.computeCodeProof(code, env.nonce)
+                viewerConnectedHostLabel = env.hostName.ifBlank { "Elite Camera Host" }
+                viewerSignalClient?.send(
+                    SignalingEnvelope(
+                        type = SignalTypes.PAIR_REQUEST,
+                        requestId = viewerRequestId,
+                        viewerName = settings.deviceName,
+                        deviceModel = Build.MODEL,
+                        codeProof = proof,
+                        viewerPubKey = SignalCrypto.encodePublicKey(viewerKeyPair!!.public)
+                    )
+                )
+                _viewerState.update {
+                    it.copy(
+                        status = if (env.requireApproval) ViewerStatus.AWAITING_APPROVAL else ViewerStatus.CONNECTING,
+                        connectedHostName = viewerConnectedHostLabel
+                    )
+                }
+            }
+
+            SignalTypes.PAIR_APPROVED -> {
+                val keyPair = viewerKeyPair ?: return
+                val aesKey = runCatching {
+                    val hostPub = SignalCrypto.decodePublicKey(env.hostPubKey)
+                    SignalCrypto.deriveSharedAesKey(keyPair, hostPub, code)
+                }.getOrElse {
+                    disconnectViewerInternal(ViewerStatus.ERROR, "Key exchange verification failed")
+                    return
+                }
+                viewerAesKey = aesKey
+                viewerConnectedHostLabel = env.hostName.ifBlank { viewerConnectedHostLabel.ifBlank { "Elite Camera Host" } }
+                val now = System.currentTimeMillis()
+                _viewerState.update {
+                    it.copy(
+                        status = ViewerStatus.CONNECTING,
+                        connectedHostName = viewerConnectedHostLabel,
+                        connectedAtMs = now
+                    )
+                }
+                startViewerWebRtc(settings)
+            }
+
+            SignalTypes.PAIR_REJECTED -> {
+                disconnectViewerInternal(
+                    ViewerStatus.ERROR,
+                    env.reason.ifBlank { "Host declined or pairing code expired" }
+                )
+            }
+
+            SignalTypes.HOST_STOPPED -> {
+                disconnectViewerInternal(
+                    ViewerStatus.DISCONNECTED,
+                    env.reason.ifBlank { "Host stopped live streaming" }
+                )
+            }
+
+            SignalTypes.ENCRYPTED_SIGNAL -> {
+                val aesKey = viewerAesKey ?: return
+                val payload = runCatching {
+                    val plain = SignalCrypto.decrypt(env.iv, env.ciphertext, aesKey)
+                    signalingJson.decodeFromString<DecryptedRtcPayload>(plain)
+                }.getOrNull() ?: return
+
+                when (payload.kind) {
+                    "offer" -> {
+                        webRtcEngine.handleRemoteOfferAndCreateAnswer(
+                            offerSdp = payload.sdp,
+                            onAnswerCreated = { answer ->
+                                sendEncryptedToHost(
+                                    DecryptedRtcPayload(kind = "answer", sdp = answer.description)
+                                )
+                            },
+                            onError = { err ->
+                                disconnectViewerInternal(ViewerStatus.ERROR, err)
+                            }
+                        )
+                    }
+                    "ice" -> {
+                        webRtcEngine.addIceCandidate(
+                            payload.sdpMid,
+                            payload.sdpMLineIndex,
+                            payload.candidate
+                        )
+                    }
+                }
+            }
+
+            SignalTypes.ERROR -> {
+                disconnectViewerInternal(ViewerStatus.ERROR, env.reason)
+            }
+        }
+    }
+
+    private fun startViewerWebRtc(settings: AppSettings) {
+        webRtcEngine.startViewerSession(
+            stunUrl = settings.stunServerUrl,
+            turnUrl = settings.turnServerUrl,
+            turnUser = settings.turnUsername,
+            turnCred = settings.turnCredential,
+            onIceCandidate = { ice ->
+                sendEncryptedToHost(
+                    DecryptedRtcPayload(
+                        kind = "ice",
+                        sdpMid = ice.sdpMid ?: "",
+                        sdpMLineIndex = ice.sdpMLineIndex,
+                        candidate = ice.sdp
+                    )
+                )
+            },
+            onRemoteVideoTrack = { track ->
+                _viewerState.update {
+                    it.copy(
+                        status = ViewerStatus.STREAMING,
+                        remoteVideoTrack = track
+                    )
+                }
+                startViewerStatsTicker()
+            },
+            onConnectionStateChange = { pcState ->
+                when (pcState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        _viewerState.update { it.copy(status = ViewerStatus.STREAMING) }
+                        startViewerStatsTicker()
+                    }
+                    PeerConnection.PeerConnectionState.FAILED -> {
+                        disconnectViewerInternal(ViewerStatus.ERROR, "WebRTC ICE connection failed")
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED,
+                    PeerConnection.PeerConnectionState.CLOSED -> {
+                        if (_viewerState.value.status == ViewerStatus.STREAMING) {
+                            disconnectViewerInternal(ViewerStatus.DISCONNECTED, "Stream closed")
+                        }
+                    }
+                    else -> {}
+                }
+            },
+            onError = { err ->
+                disconnectViewerInternal(ViewerStatus.ERROR, err)
+            }
+        )
+    }
+
+    private fun sendEncryptedToHost(payload: DecryptedRtcPayload) {
+        val key = viewerAesKey ?: return
+        val json = signalingJson.encodeToString(payload)
+        val (iv, cipher) = SignalCrypto.encrypt(json, key)
+        viewerSignalClient?.send(
+            SignalingEnvelope(
+                type = SignalTypes.ENCRYPTED_SIGNAL,
+                requestId = viewerRequestId,
+                iv = iv,
+                ciphertext = cipher
+            )
+        )
+    }
+
+    private fun startViewerStatsTicker() {
+        viewerStatsJob?.cancel()
+        viewerStatsJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                if (_viewerState.value.status != ViewerStatus.STREAMING) break
+                webRtcEngine.sampleStats(isHost = false) { stats ->
+                    _viewerState.update { it.copy(telemetry = stats) }
+                }
+            }
+        }
+    }
+
+    fun disconnectViewer() {
+        disconnectViewerInternal(ViewerStatus.DISCONNECTED, "Disconnected by viewer")
+    }
+
+    private fun disconnectViewerInternal(targetStatus: ViewerStatus, message: String) {
+        viewerStatsJob?.cancel()
+        viewerStatsJob = null
+        val prev = _viewerState.value
+        if (prev.connectedAtMs > 0L && prev.status == ViewerStatus.STREAMING) {
+            val durationSec = ((System.currentTimeMillis() - prev.connectedAtMs) / 1000L)
+                .coerceAtLeast(1L)
+            scope.launch {
+                historyRepository.recordSession(
+                    ConnectionHistoryEntity(
+                        role = SessionRole.VIEWER.label,
+                        peerName = prev.connectedHostName.ifBlank { "Camera Host" },
+                        transportMode = prev.mode.label,
+                        pairingCodeMasked = PairingCodeGenerator.maskCode(prev.pairingCodeInput),
+                        endpointSummary = viewerEndpointUsed.ifBlank { prev.mode.label },
+                        statusOutcome = message,
+                        durationSeconds = durationSec,
+                        avgBitrateKbps = prev.telemetry.bitrateKbps,
+                        avgLatencyMs = prev.telemetry.latencyMs
+                    )
+                )
+            }
+        }
+        viewerSignalClient?.disconnect()
+        viewerSignalClient = null
+        webRtcEngine.closeSession()
+        viewerAesKey = null
+        _viewerState.update {
+            it.copy(
+                status = targetStatus,
+                remoteVideoTrack = null,
+                errorMessage = if (targetStatus == ViewerStatus.ERROR) message else null,
+                connectedAtMs = 0L
+            )
+        }
+    }
+}

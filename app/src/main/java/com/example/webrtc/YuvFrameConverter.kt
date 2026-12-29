@@ -1,0 +1,96 @@
+package com.example.webrtc
+
+import androidx.camera.core.ImageProxy
+import org.webrtc.JavaI420Buffer
+import org.webrtc.VideoFrame
+import java.nio.ByteBuffer
+
+object YuvFrameConverter {
+
+    /**
+     * Converts CameraX ImageProxy (ImageFormat.YUV_420_888) into a WebRTC VideoFrame backed by
+     * JavaI420Buffer. Caller must release the returned VideoFrame after onFrameCaptured().
+     */
+    fun toVideoFrame(image: ImageProxy): VideoFrame {
+        val width = image.width
+        val height = image.height
+        val i420Buffer = JavaI420Buffer.allocate(width, height)
+
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        copyPlane(
+            src = yPlane.buffer,
+            srcRowStride = yPlane.rowStride,
+            srcPixelStride = yPlane.pixelStride,
+            dst = i420Buffer.dataY,
+            dstStride = i420Buffer.strideY,
+            width = width,
+            height = height
+        )
+
+        val chromaWidth = (width + 1) / 2
+        val chromaHeight = (height + 1) / 2
+
+        copyPlane(
+            src = uPlane.buffer,
+            srcRowStride = uPlane.rowStride,
+            srcPixelStride = uPlane.pixelStride,
+            dst = i420Buffer.dataU,
+            dstStride = i420Buffer.strideU,
+            width = chromaWidth,
+            height = chromaHeight
+        )
+
+        copyPlane(
+            src = vPlane.buffer,
+            srcRowStride = vPlane.rowStride,
+            srcPixelStride = vPlane.pixelStride,
+            dst = i420Buffer.dataV,
+            dstStride = i420Buffer.strideV,
+            width = chromaWidth,
+            height = chromaHeight
+        )
+
+        return VideoFrame(
+            i420Buffer,
+            image.imageInfo.rotationDegrees,
+            image.imageInfo.timestamp
+        )
+    }
+
+    private fun copyPlane(
+        src: ByteBuffer,
+        srcRowStride: Int,
+        srcPixelStride: Int,
+        dst: ByteBuffer,
+        dstStride: Int,
+        width: Int,
+        height: Int
+    ) {
+        val srcDup = src.duplicate()
+        val dstDup = dst.duplicate()
+        val rowBytes = ByteArray(width)
+
+        for (row in 0 until height) {
+            val srcOffset = row * srcRowStride
+            val dstOffset = row * dstStride
+            srcDup.position(srcOffset)
+
+            if (srcPixelStride == 1) {
+                srcDup.get(rowBytes, 0, width)
+                dstDup.position(dstOffset)
+                dstDup.put(rowBytes, 0, width)
+            } else {
+                var colOffset = srcOffset
+                for (col in 0 until width) {
+                    rowBytes[col] = srcDup.get(colOffset)
+                    colOffset += srcPixelStride
+                }
+                dstDup.position(dstOffset)
+                dstDup.put(rowBytes, 0, width)
+            }
+        }
+    }
+}

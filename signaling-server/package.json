@@ -1,0 +1,13 @@
+{
+  "name": "elite-camera-signaling-server",
+  "version": "1.0.0",
+  "description": "Secure WebSocket (WSS) signaling server for Elite Remote Camera with temporary pairing codes, auto-expiration, rate limiting, and host approval gating.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/server.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,233 @@
+package com.example
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.example.data.local.ConnectionHistoryEntity
+import com.example.data.model.ConnectionMode
+import com.example.data.model.HostStatus
+import com.example.data.settings.AppSettings
+import com.example.security.PairingCodeGenerator
+import com.example.security.SignalCrypto
+import com.example.service.HostSessionState
+import com.example.service.ViewerSessionState
+import com.example.signaling.LocalWebSocketSignalingServer
+import com.example.signaling.SignalTypes
+import com.example.signaling.SignalingClient
+import com.example.signaling.SignalingEnvelope
+import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.ViewerScreen
+import com.example.ui.theme.EliteCameraTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class EliteCameraTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun `pairing code generator produces valid 6 digit codes and masks safely`() {
+        val code = PairingCodeGenerator.generateSixDigitCode()
+        assertTrue(PairingCodeGenerator.isValidFormat(code))
+        assertEquals(6, code.length)
+        assertEquals("${code.take(2)}••${code.takeLast(2)}", PairingCodeGenerator.maskCode(code))
+    }
+
+    @Test
+    fun `ecdh key agreement and aes gcm encryption round trip succeeds only with matching code`() {
+        val hostKeys = SignalCrypto.generateEphemeralKeyPair()
+        val viewerKeys = SignalCrypto.generateEphemeralKeyPair()
+        val code = "482910"
+
+        val hostPub = SignalCrypto.decodePublicKey(SignalCrypto.encodePublicKey(hostKeys.public))
+        val viewerPub = SignalCrypto.decodePublicKey(SignalCrypto.encodePublicKey(viewerKeys.public))
+
+        val hostAes = SignalCrypto.deriveSharedAesKey(hostKeys, viewerPub, code)
+        val viewerAes = SignalCrypto.deriveSharedAesKey(viewerKeys, hostPub, code)
+
+        val secretSdp = "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\n"
+        val (iv, ciphertext) = SignalCrypto.encrypt(secretSdp, hostAes)
+        assertNotEquals(secretSdp, ciphertext)
+
+        val decrypted = SignalCrypto.decrypt(iv, ciphertext, viewerAes)
+        assertEquals(secretSdp, decrypted)
+
+        // Wrong pairing code derives a different key and must fail GCM authentication
+        val wrongAes = SignalCrypto.deriveSharedAesKey(viewerKeys, hostPub, "999999")
+        val wrongResult = runCatching { SignalCrypto.decrypt(iv, ciphertext, wrongAes) }
+        assertTrue(wrongResult.isFailure)
+    }
+
+    @Test
+    fun `local websocket signaling server enforces pairing proof and host approval`() {
+        val readyLatch = CountDownLatch(1)
+        val approvalLatch = CountDownLatch(1)
+        val approvedClientLatch = CountDownLatch(1)
+        val rejectedWrongCodeLatch = CountDownLatch(1)
+        val pendingReqId = AtomicReference<String>()
+        val boundPortRef = AtomicReference<Int>()
+
+        val server = LocalWebSocketSignalingServer(
+            port = 0,
+            hostName = "TestHost",
+            requireApproval = true,
+            onServerReady = { port ->
+                boundPortRef.set(port)
+                readyLatch.countDown()
+            },
+            onPendingViewerRequest = { req, _ ->
+                pendingReqId.set(req.requestId)
+                approvalLatch.countDown()
+            },
+            onAutoApprovedViewer = { _, _ -> },
+            onEncryptedSignalReceived = { _, _, _ -> },
+            onViewerDisconnected = {},
+            onServerError = {}
+        )
+        server.updatePairingCode("123456", System.currentTimeMillis() + 60_000L)
+        server.start()
+
+        try {
+            assertTrue(readyLatch.await(5, TimeUnit.SECONDS))
+            val url = "ws://127.0.0.1:${boundPortRef.get()}"
+
+            // 1. Test wrong code rejection
+            val badKeyPair = SignalCrypto.generateEphemeralKeyPair()
+            val badClient = SignalingClient(
+                onConnected = {},
+                onMessage = { env ->
+                    if (env.type == SignalTypes.SERVER_HELLO) {
+                        val badProof = SignalCrypto.computeCodeProof("000000", env.nonce)
+                        // handled outside
+                    }
+                },
+                onClosed = {},
+                onFailure = {}
+            )
+            var badClientRef: SignalingClient? = null
+            badClientRef = SignalingClient(
+                onConnected = {},
+                onMessage = { env ->
+                    when (env.type) {
+                        SignalTypes.SERVER_HELLO -> {
+                            badClientRef?.send(
+                                SignalingEnvelope(
+                                    type = SignalTypes.PAIR_REQUEST,
+                                    requestId = "req-bad",
+                                    codeProof = SignalCrypto.computeCodeProof("000000", env.nonce),
+                                    viewerPubKey = SignalCrypto.encodePublicKey(badKeyPair.public)
+                                )
+                            )
+                        }
+                        SignalTypes.PAIR_REJECTED -> rejectedWrongCodeLatch.countDown()
+                    }
+                },
+                onClosed = {},
+                onFailure = {}
+            )
+            badClientRef.connect(url)
+            assertTrue(rejectedWrongCodeLatch.await(5, TimeUnit.SECONDS))
+            badClientRef.disconnect()
+            badClient.disconnect()
+
+            // 2. Test valid code + host approval gate
+            val goodKeyPair = SignalCrypto.generateEphemeralKeyPair()
+            var goodClientRef: SignalingClient? = null
+            goodClientRef = SignalingClient(
+                onConnected = {},
+                onMessage = { env ->
+                    when (env.type) {
+                        SignalTypes.SERVER_HELLO -> {
+                            goodClientRef?.send(
+                                SignalingEnvelope(
+                                    type = SignalTypes.PAIR_REQUEST,
+                                    requestId = "req-good",
+                                    viewerName = "Pixel Viewer",
+                                    codeProof = SignalCrypto.computeCodeProof("123456", env.nonce),
+                                    viewerPubKey = SignalCrypto.encodePublicKey(goodKeyPair.public)
+                                )
+                            )
+                        }
+                        SignalTypes.PAIR_APPROVED -> approvedClientLatch.countDown()
+                    }
+                },
+                onClosed = {},
+                onFailure = {}
+            )
+            goodClientRef.connect(url)
+            assertTrue(approvalLatch.await(5, TimeUnit.SECONDS))
+            assertFalse(approvedClientLatch.await(200, TimeUnit.MILLISECONDS))
+
+            server.approveViewer(pendingReqId.get())
+            assertTrue(approvedClientLatch.await(5, TimeUnit.SECONDS))
+            goodClientRef.disconnect()
+        } finally {
+            server.stop(300)
+        }
+    }
+
+    @Test
+    fun `dashboard and history screens render and trigger actions`() {
+        var hostClicked = false
+        composeRule.setContent {
+            EliteCameraTheme {
+                DashboardScreen(
+                    hostState = HostSessionState(status = HostStatus.IDLE),
+                    viewerState = ViewerSessionState(),
+                    recentHistory = listOf(
+                        ConnectionHistoryEntity(
+                            id = 1,
+                            role = "Camera Host",
+                            peerName = "Pixel 9",
+                            transportMode = ConnectionMode.LOCAL_WIFI.label,
+                            pairingCodeMasked = "48••10",
+                            endpointSummary = "192.168.1.12",
+                            statusOutcome = "Stopped by Host",
+                            durationSeconds = 95,
+                            avgBitrateKbps = 2100,
+                            avgLatencyMs = 18
+                        )
+                    ),
+                    onOpenHost = { hostClicked = true },
+                    onOpenViewer = {},
+                    onOpenHistory = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("ELITE CAMERA").assertIsDisplayed()
+        composeRule.onNodeWithTag("launch_host_button").performClick()
+        assertTrue(hostClicked)
+    }
+
+    @Test
+    fun `history screen empty state renders cleanly`() {
+        composeRule.setContent {
+            EliteCameraTheme {
+                HistoryScreen(
+                    entries = emptyList(),
+                    onDeleteEntry = {},
+                    onClearAll = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No Connection Logs Yet").assertIsDisplayed()
+    }
+}
