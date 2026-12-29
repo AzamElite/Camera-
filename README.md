@@ -1,21 +1,22 @@
 # Elite Camera (`lit_camera.apk`) — Mobile APK & Setup Guide
 
-> **Direct Mobile APK Folder:** **`apk/lit_camera.apk`** (automatically compiled & saved inside the **`apk/`** folder on GitHub after every push).
+> **Direct Mobile APK & Compressed ZIP Folder:** **`apk/lit_camera.apk`** & **`apk/lit_camera.zip`** (automatically compiled & saved inside the **`apk/`** folder on GitHub after every push).
 
 ## How to Download `lit_camera.apk` on Your Mobile Phone
-1. **Option 1 (1-Tap Direct Download Link at Bottom):** Scroll to the **Direct Mobile Download (`lit_camera.apk`)** section at the bottom of this page and tap **`Download lit_camera.apk Directly`**. Your phone downloads the `.apk` file immediately (no ZIP extraction needed).
-2. **Option 2 (Inside `apk/` Folder on GitHub):** Open the **`apk/`** folder at the top of this repo -> tap **`lit_camera.apk`** -> tap **View raw** / **Download**.
-3. **Option 3 (GitHub Releases):** Open **Releases -> Latest** and tap **`lit_camera.apk`** (or **`lit_camera-release-unsigned.aab`** for Google Play Console).
+1. **Option 1 (1-Tap Direct Link at Bottom):** Scroll to **Direct Mobile Download (`lit_camera.apk`)** at the bottom of this page and tap **`Download lit_camera.apk Directly`** (or compressed **`lit_camera.zip`**).
+2. **Option 2 (Inside `apk/` Folder on GitHub):** Open the **`apk/`** folder above -> tap **`lit_camera.apk`** (or **`lit_camera.zip`**) -> tap **View raw** / **Download**.
+3. **Option 3 (GitHub Releases & Actions):** Open **Releases -> Latest** or **Actions -> Artifacts** (`lit-camera-apk` / `lit-camera-aab`).
 
 ---
 
-## Options to Change APK Filename / Build Variant on GitHub
-1. Open **Actions -> Build Elite Camera APK & AAB -> Run workflow**.
-2. Customize any option before building:
+## Options to Change APK Filename / Build Variant / Signing on GitHub
+1. Open **Actions -> Build Elite Camera APK & AAB -> Run workflow** to change:
    - **`apk_name`**: Output APK filename (default: `lit_camera.apk`).
    - **`aab_name`**: Output AAB base filename (default: `lit_camera`).
    - **`build_variant`**: `debug_and_release_aab`, `debug_only`, or `release_only`.
    - **`publish_to_release`**: Update **Releases -> Latest** (`true` / `false`).
+2. **Play Store Release Signing (Optional):** In GitHub **Settings -> Secrets and variables -> Actions**, add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` to generate signed release `.aab` bundles automatically.
+3. **Workflow Write Permission:** Make sure GitHub **Settings -> Actions -> General -> Workflow permissions** is set to **Read and write permissions** so GitHub Actions can save `apk/lit_camera.apk` and `apk/lit_camera.zip` into the `apk/` folder.
 
 ---
 
@@ -28,7 +29,6 @@
 
 ## Direct Mobile Download (`lit_camera.apk`)
 <!-- DIRECT_APK_LINK_START -->
-- **1-Tap Direct Mobile APK Download (No ZIP):** [Download `lit_camera.apk` Directly](https://github.com/AzamElite/Camera-/releases/latest/download/lit_camera.apk)
-- **Direct File Inside `apk/` Folder:** [`apk/lit_camera.apk` (Tap to download raw APK)](https://github.com/AzamElite/Camera-/raw/refs/heads/main/apk/lit_camera.apk)
-- **Play Console `.aab` & All Releases:** [Open GitHub Releases](https://github.com/AzamElite/Camera-/releases/latest)
+- Once the GitHub Actions workflow finishes building, this section automatically updates with **1-tap direct download links** for **`lit_camera.apk`** and compressed **`lit_camera.zip`**, and saves both inside the **`apk/`** folder.
+- You can also open **Releases -> Latest** or **Actions -> Artifacts** on this repository.
 <!-- DIRECT_APK_LINK_END -->
