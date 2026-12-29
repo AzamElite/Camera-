@@ -28,6 +28,7 @@
 
 ## Direct Mobile Download (`lit_camera.apk`)
 <!-- DIRECT_APK_LINK_START -->
-- Once the GitHub Actions workflow finishes building, this section automatically updates with your **1-tap direct `lit_camera.apk` download link** and saves the compiled **`apk/lit_camera.apk`** file inside the **`apk/`** folder.
-- You can also open **Releases -> Latest** on this repository to download `lit_camera.apk` directly on mobile.
+- **1-Tap Direct Mobile APK Download (No ZIP):** [Download `lit_camera.apk` Directly](https://github.com/AzamElite/Camera-/releases/latest/download/lit_camera.apk)
+- **Direct File Inside `apk/` Folder:** [`apk/lit_camera.apk` (Tap to download raw APK)](https://github.com/AzamElite/Camera-/raw/refs/heads/main/apk/lit_camera.apk)
+- **Play Console `.aab` & All Releases:** [Open GitHub Releases](https://github.com/AzamElite/Camera-/releases/latest)
 <!-- DIRECT_APK_LINK_END -->

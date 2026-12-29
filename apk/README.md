@@ -3,6 +3,7 @@
 This folder holds the compiled Android APK (**`lit_camera.apk`**) generated automatically by GitHub Actions after each push.
 
 <!-- DIRECT_APK_LINK_START -->
-- **Once the current GitHub Actions workflow finishes building**, **`lit_camera.apk`** will appear directly inside this `apk/` folder (`apk/lit_camera.apk`), and the 1-tap direct download link below will activate automatically.
-- You can also open **Releases -> Latest** in this repository to download `lit_camera.apk` directly on your phone.
+- **1-Tap Direct Mobile APK Download (No ZIP):** [Download `lit_camera.apk` Directly](https://github.com/AzamElite/Camera-/releases/latest/download/lit_camera.apk)
+- **Direct File Inside `apk/` Folder:** [`apk/lit_camera.apk` (Tap to download raw APK)](https://github.com/AzamElite/Camera-/raw/refs/heads/main/apk/lit_camera.apk)
+- **Play Console `.aab` & All Releases:** [Open GitHub Releases](https://github.com/AzamElite/Camera-/releases/latest)
 <!-- DIRECT_APK_LINK_END -->
