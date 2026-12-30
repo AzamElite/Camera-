@@ -8,12 +8,15 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ConnectionMode
 import com.example.data.model.VideoQualityPreset
 import com.example.signaling.MqttWebSocketSignalingClient
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.util.UUID
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "elite_camera_settings"
@@ -21,6 +24,8 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 
 data class AppSettings(
     val deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
+    val viewerDeviceId: String = "",
+    val trustedViewerIds: Set<String> = emptySet(),
     val defaultMode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
     val remoteSignalingUrl: String = MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
     val localServerPort: Int = 8443,
@@ -28,7 +33,7 @@ data class AppSettings(
     val turnServerUrl: String = "",
     val turnUsername: String = "",
     val turnCredential: String = "",
-    val videoQuality: VideoQualityPreset = VideoQualityPreset.HD_720P_30,
+    val videoQuality: VideoQualityPreset = VideoQualityPreset.AUTO_SPEED,
     val pairingExpirySeconds: Int = 0,
     val requireHostApproval: Boolean = true,
     val enableAudioByDefault: Boolean = false
@@ -38,6 +43,8 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val DEVICE_NAME = stringPreferencesKey("device_name")
+        val VIEWER_DEVICE_ID = stringPreferencesKey("viewer_device_id")
+        val TRUSTED_VIEWER_IDS = stringSetPreferencesKey("trusted_viewer_ids")
         val DEFAULT_MODE = stringPreferencesKey("default_mode")
         val REMOTE_SIGNALING_URL = stringPreferencesKey("remote_signaling_url")
         val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
@@ -72,6 +79,8 @@ class SettingsRepository(private val context: Context) {
         val default = AppSettings()
         AppSettings(
             deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: default.deviceName,
+            viewerDeviceId = prefs[Keys.VIEWER_DEVICE_ID].orEmpty(),
+            trustedViewerIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet(),
             defaultMode = prefs[Keys.DEFAULT_MODE]?.let { name ->
                 ConnectionMode.entries.find { it.name == name }
             } ?: default.defaultMode,
@@ -91,10 +100,36 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    suspend fun getOrCreateViewerDeviceId(): String {
+        val existing = settings.first().viewerDeviceId
+        if (existing.isNotBlank()) return existing
+        val generated = UUID.randomUUID().toString()
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.VIEWER_DEVICE_ID] = generated
+        }
+        return generated
+    }
+
+    suspend fun trustViewerDevice(viewerDeviceId: String) {
+        if (viewerDeviceId.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()
+            prefs[Keys.TRUSTED_VIEWER_IDS] = current + viewerDeviceId
+        }
+    }
+
+    suspend fun clearTrustedViewers() {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.TRUSTED_VIEWER_IDS] = emptySet()
+        }
+    }
+
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         context.settingsDataStore.edit { prefs ->
             val current = AppSettings(
                 deviceName = prefs[Keys.DEVICE_NAME] ?: AppSettings().deviceName,
+                viewerDeviceId = prefs[Keys.VIEWER_DEVICE_ID].orEmpty(),
+                trustedViewerIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet(),
                 defaultMode = prefs[Keys.DEFAULT_MODE]?.let { n ->
                     ConnectionMode.entries.find { it.name == n }
                 } ?: ConnectionMode.LOCAL_WIFI,
@@ -106,7 +141,7 @@ class SettingsRepository(private val context: Context) {
                 turnCredential = prefs[Keys.TURN_CREDENTIAL] ?: "",
                 videoQuality = prefs[Keys.VIDEO_QUALITY]?.let { n ->
                     VideoQualityPreset.entries.find { it.name == n }
-                } ?: VideoQualityPreset.HD_720P_30,
+                } ?: VideoQualityPreset.AUTO_SPEED,
                 pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: 0,
                 requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: true,
                 enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: false

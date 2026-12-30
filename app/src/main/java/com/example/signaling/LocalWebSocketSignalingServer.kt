@@ -15,6 +15,7 @@ class LocalWebSocketSignalingServer(
     port: Int,
     private val hostName: String,
     private val requireApproval: Boolean,
+    private val isTrustedViewer: (viewerDeviceId: String) -> Boolean = { false },
     private val onServerReady: (Int) -> Unit,
     private val onPendingViewerRequest: (PendingViewerRequest, String) -> Unit,
     private val onAutoApprovedViewer: (PendingViewerRequest, String) -> Unit,
@@ -135,13 +136,15 @@ class LocalWebSocketSignalingServer(
 
         val request = PendingViewerRequest(
             requestId = reqId,
+            viewerDeviceId = env.viewerDeviceId,
             viewerName = env.viewerName.ifBlank { "Remote Viewer" },
             deviceModel = env.deviceModel.ifBlank { "Android Device" },
             endpointLabel = conn.remoteSocketAddress?.address?.hostAddress ?: "Local Wi-Fi",
             requestedAtMs = now
         )
 
-        if (requireApproval) {
+        val trusted = env.viewerDeviceId.isNotBlank() && isTrustedViewer(env.viewerDeviceId)
+        if (requireApproval && !trusted) {
             onPendingViewerRequest(request, env.viewerPubKey)
         } else {
             approveViewer(reqId)

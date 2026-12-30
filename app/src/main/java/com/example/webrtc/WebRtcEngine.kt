@@ -1,6 +1,14 @@
 package com.example.webrtc
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.example.data.model.StreamTelemetry
@@ -16,14 +24,17 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WebRtcEngine(private val context: Context) {
@@ -65,6 +76,8 @@ class WebRtcEngine(private val context: Context) {
     private var localVideoTrack: VideoTrack? = null
     private var localAudioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    @Volatile
+    private var activeQualityPreset: VideoQualityPreset = VideoQualityPreset.HD_720P_30
 
     private val iceLock = Any()
     private var remoteDescriptionSet = false
@@ -73,6 +86,20 @@ class WebRtcEngine(private val context: Context) {
 
     private var lastBytesTotal: Long = 0L
     private var lastStatsTimeMs: Long = 0L
+
+    fun resolveEffectiveQuality(preset: VideoQualityPreset): VideoQualityPreset {
+        if (preset != VideoQualityPreset.AUTO_SPEED) return preset
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val isWifiOrEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val downstreamKbps = caps?.linkDownstreamBandwidthKbps ?: 0
+        return if (isWifiOrEthernet || downstreamKbps >= 15_000) {
+            VideoQualityPreset.FHD_1080P_30
+        } else {
+            VideoQualityPreset.HD_720P_30
+        }
+    }
 
     fun startHostSession(
         stunUrl: String,
@@ -87,6 +114,9 @@ class WebRtcEngine(private val context: Context) {
         onError: (String) -> Unit
     ) {
         closeSession()
+        val effective = resolveEffectiveQuality(quality)
+        activeQualityPreset = effective
+
         val pc = createPeerConnection(
             stunUrl = stunUrl,
             turnUrl = turnUrl,
@@ -102,7 +132,7 @@ class WebRtcEngine(private val context: Context) {
         peerConnection = pc
 
         val vSource = peerConnectionFactory.createVideoSource(false)
-        vSource.adaptOutputFormat(quality.width, quality.height, quality.fps)
+        vSource.adaptOutputFormat(effective.width, effective.height, effective.fps)
         localVideoSource = vSource
 
         val vTrack = peerConnectionFactory.createVideoTrack("ELITE_VIDEO_TRACK", vSource)
@@ -119,15 +149,7 @@ class WebRtcEngine(private val context: Context) {
             pc.addTrack(aTrack, listOf("ELITE_STREAM"))
         }
 
-        // Apply max bitrate to video sender parameters
-        pc.senders.firstOrNull { it.track()?.kind() == "video" }?.let { sender ->
-            val params = sender.parameters
-            params.encodings.forEach { enc ->
-                enc.maxBitrateBps = quality.maxBitrateKbps * 1000
-                enc.maxFramerate = quality.fps
-            }
-            sender.parameters = params
-        }
+        applyVideoSenderParameters(pc, effective)
 
         val sdpConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
@@ -135,18 +157,71 @@ class WebRtcEngine(private val context: Context) {
         }
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription) {
+                val tuned = SessionDescription(
+                    desc.type,
+                    tuneSdpBitrates(desc.description, effective)
+                )
                 pc.setLocalDescription(object : SdpObserver {
-                    override fun onSetSuccess() = onOfferCreated(desc)
+                    override fun onSetSuccess() = onOfferCreated(tuned)
                     override fun onSetFailure(err: String?) = onError(err ?: "SetLocalDescription failed")
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onCreateFailure(p0: String?) {}
-                }, desc)
+                }, tuned)
             }
 
             override fun onCreateFailure(err: String?) = onError(err ?: "CreateOffer failed")
             override fun onSetSuccess() {}
             override fun onSetFailure(p0: String?) {}
         }, sdpConstraints)
+    }
+
+    fun updateHostVideoQuality(quality: VideoQualityPreset): VideoQualityPreset {
+        val effective = resolveEffectiveQuality(quality)
+        activeQualityPreset = effective
+        localVideoSource?.adaptOutputFormat(effective.width, effective.height, effective.fps)
+        peerConnection?.let { applyVideoSenderParameters(it, effective) }
+        return effective
+    }
+
+    private fun applyVideoSenderParameters(pc: PeerConnection, quality: VideoQualityPreset) {
+        pc.senders.firstOrNull { it.track()?.kind() == "video" }?.let { sender ->
+            val params = sender.parameters
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            params.encodings.forEach { enc ->
+                enc.minBitrateBps = quality.minBitrateKbps * 1000
+                enc.maxBitrateBps = quality.maxBitrateKbps * 1000
+                enc.maxFramerate = quality.fps
+                enc.scaleResolutionDownBy = 1.0
+            }
+            sender.parameters = params
+        }
+    }
+
+    private fun tuneSdpBitrates(sdp: String, quality: VideoQualityPreset): String {
+        val lines = sdp.split("\r\n").toMutableList()
+        val out = ArrayList<String>(lines.size + 4)
+        var inVideoSection = false
+        for (line in lines) {
+            if (line.startsWith("m=video")) {
+                inVideoSection = true
+                out.add(line)
+                continue
+            }
+            if (line.startsWith("m=") && !line.startsWith("m=video")) {
+                inVideoSection = false
+            }
+            if (inVideoSection && line.startsWith("a=fmtp:")) {
+                val extra = "x-google-min-bitrate=${quality.minBitrateKbps};x-google-start-bitrate=${quality.startBitrateKbps};x-google-max-bitrate=${quality.maxBitrateKbps}"
+                if (!line.contains("x-google-start-bitrate")) {
+                    out.add("$line;$extra")
+                } else {
+                    out.add(line)
+                }
+            } else {
+                out.add(line)
+            }
+        }
+        return out.joinToString("\r\n")
     }
 
     fun startViewerSession(
@@ -221,7 +296,8 @@ class WebRtcEngine(private val context: Context) {
 
     fun handleRemoteAnswer(answerSdp: String, onError: (String) -> Unit) {
         val pc = peerConnection ?: return
-        val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
+        val tunedAnswer = tuneSdpBitrates(answerSdp, activeQualityPreset)
+        val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, tunedAnswer)
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
                 Log.d(TAG, "Remote answer applied")
@@ -232,6 +308,73 @@ class WebRtcEngine(private val context: Context) {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onCreateFailure(p0: String?) {}
         }, remoteDesc)
+    }
+
+    fun captureSnapshotFromTrack(track: VideoTrack, onCaptured: (ByteArray?) -> Unit) {
+        val done = AtomicBoolean(false)
+        lateinit var sink: VideoSink
+        sink = VideoSink { frame ->
+            if (!done.compareAndSet(false, true)) return@VideoSink
+            runCatching { track.removeSink(sink) }
+            val jpeg = runCatching { videoFrameToJpeg(frame) }.getOrNull()
+            onCaptured(jpeg)
+        }
+        runCatching { track.addSink(sink) }.onFailure {
+            if (done.compareAndSet(false, true)) onCaptured(null)
+        }
+    }
+
+    private fun videoFrameToJpeg(frame: VideoFrame): ByteArray? {
+        val i420 = frame.buffer.toI420() ?: return null
+        return try {
+            val w = i420.width
+            val h = i420.height
+            val nv21 = ByteArray(w * h * 3 / 2)
+            val yBuf = i420.dataY
+            val uBuf = i420.dataU
+            val vBuf = i420.dataV
+            val yStride = i420.strideY
+            val uStride = i420.strideU
+            val vStride = i420.strideV
+
+            var pos = 0
+            for (row in 0 until h) {
+                yBuf.position(row * yStride)
+                yBuf.get(nv21, pos, w)
+                pos += w
+            }
+            val chromaH = (h + 1) / 2
+            val chromaW = (w + 1) / 2
+            for (row in 0 until chromaH) {
+                val uRow = row * uStride
+                val vRow = row * vStride
+                for (col in 0 until chromaW) {
+                    if (pos + 1 < nv21.size) {
+                        nv21[pos++] = vBuf.get(vRow + col)
+                        nv21[pos++] = uBuf.get(uRow + col)
+                    }
+                }
+            }
+
+            val rawOut = ByteArrayOutputStream()
+            YuvImage(nv21, ImageFormat.NV21, w, h, null)
+                .compressToJpeg(Rect(0, 0, w, h), 92, rawOut)
+            val rawBytes = rawOut.toByteArray()
+            if (frame.rotation == 0) {
+                rawBytes
+            } else {
+                val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return rawBytes
+                val matrix = Matrix().apply { postRotate(frame.rotation.toFloat()) }
+                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                val rotOut = ByteArrayOutputStream()
+                rotated.compress(Bitmap.CompressFormat.JPEG, 92, rotOut)
+                if (rotated !== bmp) rotated.recycle()
+                bmp.recycle()
+                rotOut.toByteArray()
+            }
+        } finally {
+            i420.release()
+        }
     }
 
     fun addIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {

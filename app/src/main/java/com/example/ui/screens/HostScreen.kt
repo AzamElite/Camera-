@@ -1,16 +1,21 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Preview
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -36,10 +42,12 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -80,6 +88,7 @@ import com.example.data.model.CameraLensFacing
 import com.example.data.model.ConnectionMode
 import com.example.data.model.HostStatus
 import com.example.data.model.PendingViewerRequest
+import com.example.data.model.VideoQualityPreset
 import com.example.data.settings.AppSettings
 import com.example.service.HostSessionState
 import com.example.ui.components.StatusBadge
@@ -104,9 +113,11 @@ fun HostScreen(
     onStartHost: (ConnectionMode, CameraLensFacing, Boolean) -> Unit,
     onStopHost: () -> Unit,
     onSwitchLens: () -> Unit,
+    onSetLiveQuality: (VideoQualityPreset) -> Unit,
+    onSharePhotos: (List<Uri>) -> Unit,
     onToggleAudio: (Boolean) -> Unit,
     onRegenerateCode: () -> Unit,
-    onApproveViewer: (String) -> Unit,
+    onApproveViewer: (String, Boolean) -> Unit,
     onRejectViewer: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -124,6 +135,14 @@ fun HostScreen(
     }
     var permissionError by remember { mutableStateOf<String?>(null) }
     var copiedNotice by remember { mutableStateOf(false) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onSharePhotos(uris)
+        }
+    }
 
     val startPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -260,7 +279,8 @@ fun HostScreen(
                 item {
                     HostApprovalPromptCard(
                         request = req,
-                        onApprove = { onApproveViewer(req.requestId) },
+                        onApproveOnce = { onApproveViewer(req.requestId, false) },
+                        onTrustAndApprove = { onApproveViewer(req.requestId, true) },
                         onReject = { onRejectViewer(req.requestId) }
                     )
                 }
@@ -416,7 +436,7 @@ fun HostScreen(
                 }
             }
 
-            // Connected Viewer Card & Telemetry
+            // Connected Viewer Card, Live Quality / Photo Share & Telemetry
             hostState.connectedViewer?.let { viewer ->
                 item {
                     Card(
@@ -425,7 +445,10 @@ fun HostScreen(
                         colors = CardDefaults.cardColors(containerColor = MidnightCard),
                         border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f))
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -442,23 +465,147 @@ fun HostScreen(
                                     color = EmeraldLive
                                 )
                             }
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Column {
+                                Text(
+                                    text = viewer.viewerName,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${viewer.deviceModel} • ${viewer.endpointLabel}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             Text(
-                                text = viewer.viewerName,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onSurface
+                                text = "STREAM QUALITY",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSecondary
                             )
-                            Text(
-                                text = "${viewer.deviceModel} • ${viewer.endpointLabel}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                VideoQualityPreset.entries.forEach { preset ->
+                                    val selected = hostState.activeQuality == preset
+                                    val shortLabel = when (preset) {
+                                        VideoQualityPreset.AUTO_SPEED -> "Auto"
+                                        VideoQualityPreset.SD_480P_30 -> "480p"
+                                        VideoQualityPreset.HD_720P_30 -> "720p"
+                                        VideoQualityPreset.FHD_1080P_30 -> "1080p"
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onSetLiveQuality(preset) },
+                                        color = if (selected) CobaltPrimary else MidnightCardElevated,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) CyanSecondary else OutlineSteel
+                                        )
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = shortLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("host_share_photos_button"),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.65f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = CyanSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (hostState.sharedPhotosCount > 0) {
+                                        "Share More Photos (${hostState.sharedPhotosCount} sent)"
+                                    } else {
+                                        "Share Selected Photos with Viewer"
+                                    },
+                                    color = Color.White
+                                )
+                            }
                         }
                     }
                 }
 
                 item {
                     TelemetryGrid(telemetry = hostState.telemetry)
+                }
+            }
+
+            // Background Keep-Alive Helper
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MidnightCard),
+                    border = BorderStroke(1.dp, OutlineSteel)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BatterySaver,
+                                contentDescription = null,
+                                tint = CyanSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "BACKGROUND KEEP-ALIVE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSecondary
+                            )
+                        }
+                        Text(
+                            text = "Uses silent minimal notification as required by Android OS so camera continues streaming with screen locked or app minimized.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("host_battery_settings_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, OutlineSteel)
+                        ) {
+                            Text("Set Battery to Unrestricted (Prevent Background Kill)")
+                        }
+                    }
                 }
             }
         }
@@ -772,7 +919,8 @@ private fun ServerStatusCard(hostState: HostSessionState) {
 @Composable
 private fun HostApprovalPromptCard(
     request: PendingViewerRequest,
-    onApprove: () -> Unit,
+    onApproveOnce: () -> Unit,
+    onTrustAndApprove: () -> Unit,
     onReject: () -> Unit
 ) {
     AnimatedVisibility(visible = true) {
@@ -819,7 +967,7 @@ private fun HostApprovalPromptCard(
                         Text("Decline")
                     }
                     Button(
-                        onClick = onApprove,
+                        onClick = onApproveOnce,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -831,6 +979,21 @@ private fun HostApprovalPromptCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Approve", fontWeight = FontWeight.Bold)
                     }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onTrustAndApprove,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("trust_viewer_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanSecondary)
+                ) {
+                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Approve & Trust Device (No Future Prompt)")
                 }
             }
         }

@@ -60,6 +60,8 @@ object YuvFrameConverter {
         )
     }
 
+    private val rowScratch = ThreadLocal<ByteArray>()
+
     private fun copyPlane(
         src: ByteBuffer,
         srcRowStride: Int,
@@ -71,7 +73,11 @@ object YuvFrameConverter {
     ) {
         val srcDup = src.duplicate()
         val dstDup = dst.duplicate()
-        val rowBytes = ByteArray(width)
+        var rowBytes = rowScratch.get()
+        if (rowBytes == null || rowBytes.size < width) {
+            rowBytes = ByteArray(width)
+            rowScratch.set(rowBytes)
+        }
 
         val srcLimit = srcDup.limit()
         val dstLimit = dstDup.limit()

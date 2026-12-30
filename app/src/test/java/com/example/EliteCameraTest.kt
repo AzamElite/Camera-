@@ -8,21 +8,23 @@ import androidx.compose.ui.test.performClick
 import com.example.data.local.ConnectionHistoryEntity
 import com.example.data.model.ConnectionMode
 import com.example.data.model.HostStatus
+import com.example.data.model.VideoQualityPreset
 import com.example.data.settings.AppSettings
 import com.example.data.settings.SettingsRepository
 import com.example.security.PairingCodeGenerator
 import com.example.security.SignalCrypto
 import com.example.service.HostSessionState
 import com.example.service.ViewerSessionState
+import com.example.signaling.DecryptedRtcPayload
 import com.example.signaling.LocalWebSocketSignalingServer
 import com.example.signaling.MqttCodec
 import com.example.signaling.MqttWebSocketSignalingClient
 import com.example.signaling.SignalTypes
 import com.example.signaling.SignalingClient
 import com.example.signaling.SignalingEnvelope
+import com.example.signaling.signalingJson
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.HistoryScreen
-import com.example.ui.screens.ViewerScreen
 import com.example.ui.theme.EliteCameraTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -285,5 +287,109 @@ class EliteCameraTest {
         val topic = MqttWebSocketSignalingClient.roomTopicPrefix("123456")
         assertTrue(topic.startsWith("elitecam/v2/"))
         assertFalse(topic.contains("123456"))
+    }
+
+    @Test
+    fun `quality presets keep anti-pixelation minimum bitrates and remote command payloads round-trip`() {
+        for (preset in VideoQualityPreset.entries) {
+            assertTrue(preset.minBitrateKbps >= 500)
+            assertTrue(preset.startBitrateKbps >= preset.minBitrateKbps)
+            assertTrue(preset.maxBitrateKbps >= preset.startBitrateKbps)
+        }
+        assertTrue(VideoQualityPreset.FHD_1080P_30.minBitrateKbps >= 2000)
+
+        val switchCmd = DecryptedRtcPayload(
+            kind = "cmd",
+            command = "switch_camera",
+            arg = "FRONT"
+        )
+        val decodedCmd = signalingJson.decodeFromString(
+            DecryptedRtcPayload.serializer(),
+            signalingJson.encodeToString(DecryptedRtcPayload.serializer(), switchCmd)
+        )
+        assertEquals("cmd", decodedCmd.kind)
+        assertEquals("switch_camera", decodedCmd.command)
+        assertEquals("FRONT", decodedCmd.arg)
+
+        val photoChunk = DecryptedRtcPayload(
+            kind = "photo_chunk",
+            arg = "photo.jpg",
+            chunkId = "chunk-1",
+            chunkIndex = 0,
+            chunkTotal = 2,
+            data = "base64payload"
+        )
+        val decodedChunk = signalingJson.decodeFromString(
+            DecryptedRtcPayload.serializer(),
+            signalingJson.encodeToString(DecryptedRtcPayload.serializer(), photoChunk)
+        )
+        assertEquals("photo_chunk", decodedChunk.kind)
+        assertEquals(2, decodedChunk.chunkTotal)
+        assertEquals("base64payload", decodedChunk.data)
+    }
+
+    @Test
+    fun `local websocket signaling server auto-approves trusted viewer device ids`() {
+        val readyLatch = CountDownLatch(1)
+        val autoApprovedLatch = CountDownLatch(1)
+        val clientApprovedLatch = CountDownLatch(1)
+        val boundPortRef = AtomicReference<Int>()
+
+        val server = LocalWebSocketSignalingServer(
+            port = 0,
+            hostName = "TrustedHost",
+            requireApproval = true,
+            isTrustedViewer = { deviceId -> deviceId == "trusted-device-xyz" },
+            onServerReady = { port ->
+                boundPortRef.set(port)
+                readyLatch.countDown()
+            },
+            onPendingViewerRequest = { _, _ -> },
+            onAutoApprovedViewer = { req, _ ->
+                if (req.viewerDeviceId == "trusted-device-xyz") {
+                    autoApprovedLatch.countDown()
+                }
+            },
+            onEncryptedSignalReceived = { _, _, _ -> },
+            onViewerDisconnected = {},
+            onServerError = {}
+        )
+        server.updatePairingCode("654321", 0L)
+        server.start()
+
+        try {
+            assertTrue(readyLatch.await(5, TimeUnit.SECONDS))
+            val url = "ws://127.0.0.1:${boundPortRef.get()}"
+            val keyPair = SignalCrypto.generateEphemeralKeyPair()
+            var clientRef: SignalingClient? = null
+            clientRef = SignalingClient(
+                onConnected = {},
+                onMessage = { env ->
+                    when (env.type) {
+                        SignalTypes.SERVER_HELLO -> {
+                            clientRef?.send(
+                                SignalingEnvelope(
+                                    type = SignalTypes.PAIR_REQUEST,
+                                    requestId = "req-trusted",
+                                    viewerDeviceId = "trusted-device-xyz",
+                                    viewerName = "Trusted Phone",
+                                    codeProof = SignalCrypto.computeCodeProof("654321", env.nonce),
+                                    viewerPubKey = SignalCrypto.encodePublicKey(keyPair.public)
+                                )
+                            )
+                        }
+                        SignalTypes.PAIR_APPROVED -> clientApprovedLatch.countDown()
+                    }
+                },
+                onClosed = {},
+                onFailure = {}
+            )
+            clientRef.connect(url)
+            assertTrue(autoApprovedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(clientApprovedLatch.await(5, TimeUnit.SECONDS))
+            clientRef.disconnect()
+        } finally {
+            server.stop(300)
+        }
     }
 }

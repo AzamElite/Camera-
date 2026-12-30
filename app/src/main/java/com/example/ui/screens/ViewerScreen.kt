@@ -1,10 +1,14 @@
 package com.example.ui.screens
 
+import android.graphics.BitmapFactory
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,18 +20,26 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WifiFind
 import androidx.compose.material3.Button
@@ -37,12 +49,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -53,6 +67,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -61,8 +77,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.ConnectionMode
 import com.example.data.model.DiscoveredHost
+import com.example.data.model.SharedGalleryPhoto
+import com.example.data.model.VideoQualityPreset
 import com.example.data.model.ViewerStatus
 import com.example.data.settings.AppSettings
 import com.example.service.ViewerSessionState
@@ -96,6 +116,10 @@ fun ViewerScreen(
     onManualAddressChange: (String) -> Unit,
     onConnect: (DiscoveredHost?) -> Unit,
     onDisconnect: () -> Unit,
+    onSwitchRemoteCamera: () -> Unit = {},
+    onSelectRemoteQuality: (VideoQualityPreset) -> Unit = {},
+    onCaptureSnapshot: () -> Unit = {},
+    onDismissSnapshotMessage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     DisposableEffect(viewerState.mode) {
@@ -108,10 +132,17 @@ fun ViewerScreen(
     }
 
     var selectedHost by remember { mutableStateOf<DiscoveredHost?>(null) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var showGalleryDialog by remember { mutableStateOf(false) }
+    var previewPhoto by remember { mutableStateOf<SharedGalleryPhoto?>(null) }
 
     val isBusy = viewerState.status == ViewerStatus.CONNECTING ||
         viewerState.status == ViewerStatus.AWAITING_APPROVAL ||
         viewerState.status == ViewerStatus.STREAMING
+
+    if (viewerState.status != ViewerStatus.STREAMING && isFullscreen) {
+        isFullscreen = false
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -138,7 +169,7 @@ fun ViewerScreen(
                         )
                         Text(
                             text = if (viewerState.connectedHostName.isNotBlank() && isBusy) {
-                                "Host: ${viewerState.connectedHostName}"
+                                "Host: ${viewerState.connectedHostName} • ${viewerState.hostLensFacing.label}"
                             } else {
                                 "Enter 6-digit code to pair"
                             },
@@ -160,12 +191,76 @@ fun ViewerScreen(
                 }
             }
 
-            // Live WebRTC Video Viewport
-            item {
-                RemoteVideoViewport(
-                    viewerState = viewerState,
-                    eglBaseContext = eglBaseContext
-                )
+            // Live WebRTC Video Viewport (paused when Fullscreen Dialog renders the VideoTrack)
+            if (!isFullscreen) {
+                item {
+                    RemoteVideoViewport(
+                        viewerState = viewerState,
+                        eglBaseContext = eglBaseContext,
+                        onEnterFullscreen = { isFullscreen = true }
+                    )
+                }
+            }
+
+            if (viewerState.status == ViewerStatus.STREAMING) {
+                item {
+                    RemoteStreamControlsCard(
+                        viewerState = viewerState,
+                        onSwitchRemoteCamera = onSwitchRemoteCamera,
+                        onSelectRemoteQuality = onSelectRemoteQuality,
+                        onCaptureSnapshot = onCaptureSnapshot,
+                        onOpenGallery = { showGalleryDialog = true },
+                        onEnterFullscreen = { isFullscreen = true }
+                    )
+                }
+            } else if (viewerState.galleryPhotos.isNotEmpty()) {
+                item {
+                    OutlinedButton(
+                        onClick = { showGalleryDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("viewer_gallery_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.65f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = null,
+                            tint = CyanSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open Viewer Gallery (${viewerState.galleryPhotos.size})")
+                    }
+                }
+            }
+
+            viewerState.snapshotMessage?.let { msg ->
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = EmeraldLive.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = EmeraldLive,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onDismissSnapshotMessage) {
+                                Text("OK", color = Color.White)
+                            }
+                        }
+                    }
+                }
             }
 
             // Connect / Disconnect controls
@@ -428,12 +523,193 @@ fun ViewerScreen(
             }
         }
     }
+
+    val track = viewerState.remoteVideoTrack
+    if (isFullscreen && track != null && viewerState.status == ViewerStatus.STREAMING) {
+        FullscreenVideoDialog(
+            viewerState = viewerState,
+            videoTrack = track,
+            eglBaseContext = eglBaseContext,
+            onSwitchRemoteCamera = onSwitchRemoteCamera,
+            onSelectRemoteQuality = onSelectRemoteQuality,
+            onCaptureSnapshot = onCaptureSnapshot,
+            onExitFullscreen = { isFullscreen = false },
+            onDisconnect = {
+                isFullscreen = false
+                onDisconnect()
+            }
+        )
+    }
+
+    if (showGalleryDialog) {
+        ViewerGalleryDialog(
+            photos = viewerState.galleryPhotos,
+            previewPhoto = previewPhoto,
+            onSelectPhoto = { previewPhoto = it },
+            onClearPreview = { previewPhoto = null },
+            onDismiss = {
+                previewPhoto = null
+                showGalleryDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun RemoteStreamControlsCard(
+    viewerState: ViewerSessionState,
+    onSwitchRemoteCamera: () -> Unit,
+    onSelectRemoteQuality: (VideoQualityPreset) -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onOpenGallery: () -> Unit,
+    onEnterFullscreen: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MidnightCard),
+        border = BorderStroke(1.dp, OutlineSteel)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onSwitchRemoteCamera,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("viewer_switch_host_camera_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cameraswitch,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (viewerState.hostLensFacing.name == "BACK") "Use Front Cam" else "Use Rear Cam",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onEnterFullscreen,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("viewer_fullscreen_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = "Enter fullscreen",
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Full", color = Color.White)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCaptureSnapshot,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("viewer_capture_snapshot_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.65f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoCamera,
+                        contentDescription = null,
+                        tint = EmeraldLive,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Snapshot", color = Color.White)
+                }
+                OutlinedButton(
+                    onClick = onOpenGallery,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("viewer_open_gallery_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, OutlineSteel)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        tint = CyanSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Gallery (${viewerState.galleryPhotos.size})", color = Color.White)
+                }
+            }
+
+            Text(
+                text = "REMOTE QUALITY CONTROL",
+                style = MaterialTheme.typography.labelSmall,
+                color = CyanSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                VideoQualityPreset.entries.forEach { preset ->
+                    val selected = viewerState.activeQuality == preset
+                    val shortLabel = when (preset) {
+                        VideoQualityPreset.AUTO_SPEED -> "Auto"
+                        VideoQualityPreset.SD_480P_30 -> "480p"
+                        VideoQualityPreset.HD_720P_30 -> "720p"
+                        VideoQualityPreset.FHD_1080P_30 -> "1080p"
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectRemoteQuality(preset) }
+                            .testTag("viewer_quality_${preset.name.lowercase()}"),
+                        color = if (selected) CobaltPrimary else MidnightCardElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) CyanSecondary else OutlineSteel
+                        )
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun RemoteVideoViewport(
     viewerState: ViewerSessionState,
-    eglBaseContext: EglBase.Context
+    eglBaseContext: EglBase.Context,
+    onEnterFullscreen: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -516,14 +792,283 @@ private fun RemoteVideoViewport(
             if (viewerState.status == ViewerStatus.STREAMING) {
                 Row(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(12.dp)
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusBadge(
-                        label = "${viewerState.telemetry.resolution} • ${viewerState.telemetry.latencyMs}ms",
+                        label = "${viewerState.telemetry.resolution} • ${viewerState.telemetry.fps}fps • ${viewerState.telemetry.latencyMs}ms",
                         accentColor = EmeraldLive,
                         isPulsing = true
                     )
+                    IconButton(
+                        onClick = onEnterFullscreen,
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = ObsidianBackground.copy(alpha = 0.72f),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("viewport_fullscreen_icon")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fullscreen,
+                            contentDescription = "Fullscreen stream",
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenVideoDialog(
+    viewerState: ViewerSessionState,
+    videoTrack: VideoTrack,
+    eglBaseContext: EglBase.Context,
+    onSwitchRemoteCamera: () -> Unit,
+    onSelectRemoteQuality: (VideoQualityPreset) -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onExitFullscreen: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    var showHud by remember { mutableStateOf(true) }
+
+    Dialog(
+        onDismissRequest = onExitFullscreen,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        BackHandler { onExitFullscreen() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { showHud = !showHud }
+        ) {
+            WebRtcVideoRenderer(
+                videoTrack = videoTrack,
+                eglBaseContext = eglBaseContext,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            if (showHud) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .safeDrawingPadding()
+                        .align(Alignment.TopCenter)
+                        .padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusBadge(
+                        label = "${viewerState.telemetry.resolution} • ${viewerState.telemetry.latencyMs}ms • ${viewerState.hostLensFacing.label}",
+                        accentColor = EmeraldLive,
+                        isPulsing = true
+                    )
+                    IconButton(
+                        onClick = onExitFullscreen,
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = ObsidianBackground.copy(alpha = 0.78f),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("exit_fullscreen_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FullscreenExit,
+                            contentDescription = "Exit fullscreen",
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .safeDrawingPadding()
+                        .align(Alignment.BottomCenter)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VideoQualityPreset.entries.forEach { preset ->
+                            val selected = viewerState.activeQuality == preset
+                            val shortLabel = when (preset) {
+                                VideoQualityPreset.AUTO_SPEED -> "Auto"
+                                VideoQualityPreset.SD_480P_30 -> "480p"
+                                VideoQualityPreset.HD_720P_30 -> "720p"
+                                VideoQualityPreset.FHD_1080P_30 -> "1080p"
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectRemoteQuality(preset) },
+                                color = if (selected) CobaltPrimary.copy(alpha = 0.9f) else ObsidianBackground.copy(alpha = 0.75f),
+                                border = BorderStroke(1.dp, if (selected) CyanSecondary else OutlineSteel)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(shortLabel, style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onSwitchRemoteCamera,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary.copy(alpha = 0.9f))
+                        ) {
+                            Icon(Icons.Rounded.Cameraswitch, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Flip Cam")
+                        }
+                        Button(
+                            onClick = onCaptureSnapshot,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive.copy(alpha = 0.85f), contentColor = ObsidianBackground)
+                        ) {
+                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Snapshot", fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(
+                            onClick = onDisconnect,
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = CrimsonAlert,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.LinkOff, contentDescription = "Disconnect stream")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerGalleryDialog(
+    photos: List<SharedGalleryPhoto>,
+    previewPhoto: SharedGalleryPhoto?,
+    onSelectPhoto: (SharedGalleryPhoto) -> Unit,
+    onClearPreview: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = MidnightCard,
+            border = BorderStroke(1.dp, OutlineSteel)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (previewPhoto != null) previewPhoto.title else "Viewer Gallery (${photos.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = Color.White
+                    )
+                    IconButton(onClick = if (previewPhoto != null) onClearPreview else onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close gallery", tint = Color.White)
+                    }
+                }
+
+                if (previewPhoto != null) {
+                    val bmp = remember(previewPhoto.id) {
+                        BitmapFactory.decodeByteArray(previewPhoto.jpegBytes, 0, previewPhoto.jpegBytes.size)?.asImageBitmap()
+                    }
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = previewPhoto.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(4f / 3f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ObsidianBackground)
+                        )
+                    }
+                } else if (photos.isEmpty()) {
+                    Text(
+                        text = "No snapshots or shared photos yet. Tap Snapshot during live stream or ask Host to share selected photos.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(photos, key = { it.id }) { photo ->
+                            val thumb = remember(photo.id) {
+                                BitmapFactory.decodeByteArray(photo.jpegBytes, 0, photo.jpegBytes.size)?.asImageBitmap()
+                            }
+                            Card(
+                                modifier = Modifier
+                                    .width(150.dp)
+                                    .clickable { onSelectPhoto(photo) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MidnightCardElevated),
+                                border = BorderStroke(1.dp, OutlineSteel)
+                            ) {
+                                Column {
+                                    if (thumb != null) {
+                                        Image(
+                                            bitmap = thumb,
+                                            contentDescription = photo.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(110.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = photo.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

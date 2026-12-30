@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +25,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
@@ -33,6 +36,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,8 +74,10 @@ fun SettingsScreen(
     onUpdatePairingExpiry: (Int) -> Unit,
     onUpdateRequireApproval: (Boolean) -> Unit,
     onUpdateAudioByDefault: (Boolean) -> Unit,
+    onClearTrustedViewers: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var deviceNameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
     var signalingUrlDraft by remember(settings.remoteSignalingUrl) { mutableStateOf(settings.remoteSignalingUrl) }
     var portDraft by remember(settings.localServerPort) { mutableStateOf(settings.localServerPort.toString()) }
@@ -409,6 +415,47 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Trusted Viewer Devices (${settings.trustedViewerIds.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Trusted phones reconnect with pairing code without repeated approval prompts",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (settings.trustedViewerIds.isNotEmpty()) {
+                                TextButton(onClick = onClearTrustedViewers) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, OutlineSteel)
+                        ) {
+                            Text("Background Battery Settings (Keep Streaming Alive)")
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.net.Uri
 import androidx.camera.core.Preview
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -54,11 +55,16 @@ class MainViewModel(
 
     fun switchCameraLens() = streamController.switchHostCameraLens()
 
+    fun setHostLiveQuality(preset: VideoQualityPreset) = streamController.setHostLiveQuality(preset)
+
+    fun shareHostPhotos(uris: List<Uri>) = streamController.shareHostPhotosWithViewer(uris)
+
     fun toggleHostAudio(enabled: Boolean) = streamController.toggleHostAudio(enabled)
 
     fun regeneratePairingCode() = streamController.regeneratePairingCode()
 
-    fun approveViewer(requestId: String) = streamController.approvePendingViewer(requestId)
+    fun approveViewer(requestId: String, rememberDevice: Boolean = false) =
+        streamController.approvePendingViewer(requestId, rememberDevice)
 
     fun rejectViewer(requestId: String) = streamController.rejectPendingViewer(requestId)
 
@@ -77,6 +83,14 @@ class MainViewModel(
         streamController.connectViewer(selectedHost)
 
     fun disconnectViewer() = streamController.disconnectViewer()
+
+    fun requestViewerSwitchCamera() = streamController.requestViewerSwitchCamera()
+
+    fun requestViewerQuality(preset: VideoQualityPreset) = streamController.requestViewerQuality(preset)
+
+    fun captureViewerSnapshot() = streamController.captureViewerSnapshot()
+
+    fun clearViewerSnapshotMessage() = streamController.clearViewerSnapshotMessage()
 
     // History actions
     fun deleteHistoryEntry(id: Long) {
@@ -147,6 +161,12 @@ class MainViewModel(
     fun updateEnableAudioByDefault(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.updateSettings { it.copy(enableAudioByDefault = enabled) }
+        }
+    }
+
+    fun clearTrustedViewers() {
+        viewModelScope.launch {
+            settingsRepository.clearTrustedViewers()
         }
     }
 

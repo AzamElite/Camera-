@@ -1,10 +1,17 @@
 package com.example.service
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -19,7 +26,9 @@ import com.example.data.model.HostStatus
 import com.example.data.model.PairingCodeState
 import com.example.data.model.PendingViewerRequest
 import com.example.data.model.SessionRole
+import com.example.data.model.SharedGalleryPhoto
 import com.example.data.model.StreamTelemetry
+import com.example.data.model.VideoQualityPreset
 import com.example.data.model.ViewerStatus
 import com.example.data.settings.AppSettings
 import com.example.data.settings.SettingsRepository
@@ -46,15 +55,19 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import org.webrtc.PeerConnection
 import org.webrtc.VideoTrack
+import java.io.ByteArrayOutputStream
 import java.security.KeyPair
+import java.util.UUID
 
 data class HostSessionState(
     val status: HostStatus = HostStatus.IDLE,
     val mode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
     val lensFacing: CameraLensFacing = CameraLensFacing.BACK,
+    val activeQuality: VideoQualityPreset = VideoQualityPreset.AUTO_SPEED,
     val audioEnabled: Boolean = false,
     val pairingCode: PairingCodeState = PairingCodeState(),
     val localIpAddress: String? = null,
@@ -62,6 +75,7 @@ data class HostSessionState(
     val serverEndpointLabel: String = "",
     val pendingRequest: PendingViewerRequest? = null,
     val connectedViewer: ConnectedViewerInfo? = null,
+    val sharedPhotosCount: Int = 0,
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val errorMessage: String? = null,
     val sessionStartedAtMs: Long = 0L
@@ -74,6 +88,10 @@ data class ViewerSessionState(
     val manualHostAddress: String = "",
     val discoveredHosts: List<DiscoveredHost> = emptyList(),
     val connectedHostName: String = "",
+    val hostLensFacing: CameraLensFacing = CameraLensFacing.BACK,
+    val activeQuality: VideoQualityPreset = VideoQualityPreset.AUTO_SPEED,
+    val galleryPhotos: List<SharedGalleryPhoto> = emptyList(),
+    val snapshotMessage: String? = null,
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val remoteVideoTrack: VideoTrack? = null,
     val errorMessage: String? = null,
@@ -126,8 +144,10 @@ class StreamController(
     private var viewerKeyPair: KeyPair? = null
     private var viewerAesKey: ByteArray? = null
     private var viewerRequestId: String = ""
+    private var viewerDeviceId: String = ""
     private var viewerConnectedHostLabel: String = ""
     private var viewerEndpointUsed: String = ""
+    private val pendingPhotoChunks = mutableMapOf<String, MutableMap<Int, String>>()
 
     private var cachedSettings: AppSettings = AppSettings()
 
@@ -178,7 +198,9 @@ class StreamController(
                     status = HostStatus.STARTING,
                     mode = mode,
                     lensFacing = lensFacing,
+                    activeQuality = settings.videoQuality,
                     audioEnabled = effectiveAudio,
+                    sharedPhotosCount = 0,
                     errorMessage = null,
                     pendingRequest = null,
                     connectedViewer = null,
@@ -215,6 +237,86 @@ class StreamController(
             action = CameraStreamService.ACTION_SWITCH_CAMERA
         }
         context.startService(intent)
+        activeViewerRequestId?.let { reqId ->
+            sendEncryptedToViewer(
+                reqId,
+                DecryptedRtcPayload(kind = "host_state", command = "lens", arg = next.name)
+            )
+        }
+    }
+
+    fun resolveActiveHostQuality(): VideoQualityPreset {
+        return webRtcEngine.resolveEffectiveQuality(_hostState.value.activeQuality)
+    }
+
+    fun setHostLiveQuality(preset: VideoQualityPreset) {
+        _hostState.update { it.copy(activeQuality = preset) }
+        val effective = webRtcEngine.updateHostVideoQuality(preset)
+        if (_hostState.value.status != HostStatus.IDLE) {
+            val intent = Intent(context, CameraStreamService::class.java).apply {
+                action = CameraStreamService.ACTION_UPDATE_QUALITY
+            }
+            context.startService(intent)
+            activeViewerRequestId?.let { reqId ->
+                sendEncryptedToViewer(
+                    reqId,
+                    DecryptedRtcPayload(kind = "host_state", command = "quality", arg = effective.name)
+                )
+            }
+        }
+    }
+
+    fun shareHostPhotosWithViewer(uris: List<Uri>) {
+        val reqId = activeViewerRequestId ?: return
+        if (uris.isEmpty()) return
+        scope.launch {
+            uris.forEachIndexed { idx, uri ->
+                val jpegBytes = withContext(Dispatchers.IO) { compressUriToShareJpeg(uri) }
+                if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                    val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                    val chunkSize = 14_000
+                    val chunks = b64.chunked(chunkSize)
+                    val chunkId = UUID.randomUUID().toString().take(8)
+                    val title = "Shared Photo ${idx + 1}"
+                    chunks.forEachIndexed { cIdx, piece ->
+                        sendEncryptedToViewer(
+                            reqId,
+                            DecryptedRtcPayload(
+                                kind = "photo_chunk",
+                                arg = title,
+                                chunkId = chunkId,
+                                chunkIndex = cIdx,
+                                chunkTotal = chunks.size,
+                                data = piece
+                            )
+                        )
+                        delay(45L)
+                    }
+                    _hostState.update { it.copy(sharedPhotosCount = it.sharedPhotosCount + 1) }
+                }
+            }
+        }
+    }
+
+    private fun compressUriToShareJpeg(uri: Uri): ByteArray? {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+            var sample = 1
+            while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return null
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+            bmp.recycle()
+            out.toByteArray()
+        }.getOrNull()
     }
 
     fun toggleHostAudio(enabled: Boolean) {
@@ -312,6 +414,7 @@ class StreamController(
             port = port,
             hostName = settings.deviceName,
             requireApproval = settings.requireHostApproval,
+            isTrustedViewer = { deviceId -> cachedSettings.trustedViewerIds.contains(deviceId) },
             onServerReady = { boundPort ->
                 val nsdName = "EliteCam-${hostId.take(4)}"
                 nsdHelper.registerHostService(nsdName, boundPort)
@@ -538,6 +641,7 @@ class StreamController(
                 }
                 val req = PendingViewerRequest(
                     requestId = env.requestId,
+                    viewerDeviceId = env.viewerDeviceId,
                     viewerName = env.viewerName.ifBlank { "Remote Viewer" },
                     deviceModel = env.deviceModel.ifBlank { "Android" },
                     endpointLabel = if (remoteHostMqttClient != null) "Internet TLS Relay" else "Remote WSS Relay",
@@ -545,12 +649,14 @@ class StreamController(
                 )
                 pendingViewerRequests[req.requestId] = req
                 pendingViewerPubKeys[req.requestId] = env.viewerPubKey
-                if (cachedSettings.requireHostApproval) {
+                val isTrusted = env.viewerDeviceId.isNotBlank() &&
+                    cachedSettings.trustedViewerIds.contains(env.viewerDeviceId)
+                if (cachedSettings.requireHostApproval && !isTrusted) {
                     _hostState.update {
                         it.copy(status = HostStatus.APPROVAL_PENDING, pendingRequest = req)
                     }
                 } else {
-                    approvePendingViewer(req.requestId)
+                    approvePendingViewer(req.requestId, rememberDevice = false)
                 }
             }
 
@@ -572,12 +678,17 @@ class StreamController(
         }
     }
 
-    fun approvePendingViewer(requestId: String) {
+    fun approvePendingViewer(requestId: String, rememberDevice: Boolean = false) {
         val req = pendingViewerRequests[requestId] ?: return
         val viewerPubKey = pendingViewerPubKeys[requestId] ?: return
         if (_hostState.value.pairingCode.isExpired) {
             rejectPendingViewer(requestId, "Pairing code expired")
             return
+        }
+        if (rememberDevice && req.viewerDeviceId.isNotBlank()) {
+            scope.launch {
+                settingsRepository.trustViewerDevice(req.viewerDeviceId)
+            }
         }
 
         if (_hostState.value.mode == ConnectionMode.LOCAL_WIFI) {
@@ -760,14 +871,41 @@ class StreamController(
         }.getOrNull() ?: return
 
         when (payload.kind) {
-            "answer" -> webRtcEngine.handleRemoteAnswer(payload.sdp) { err ->
-                _hostState.update { it.copy(errorMessage = err) }
+            "answer" -> {
+                webRtcEngine.handleRemoteAnswer(payload.sdp) { err ->
+                    _hostState.update { it.copy(errorMessage = err) }
+                }
+                sendEncryptedToViewer(
+                    requestId,
+                    DecryptedRtcPayload(
+                        kind = "host_state",
+                        command = "lens",
+                        arg = _hostState.value.lensFacing.name
+                    )
+                )
+                sendEncryptedToViewer(
+                    requestId,
+                    DecryptedRtcPayload(
+                        kind = "host_state",
+                        command = "quality",
+                        arg = resolveActiveHostQuality().name
+                    )
+                )
             }
             "ice" -> webRtcEngine.addIceCandidate(
                 payload.sdpMid,
                 payload.sdpMLineIndex,
                 payload.candidate
             )
+            "cmd" -> when (payload.command) {
+                "switch_camera" -> switchHostCameraLens()
+                "set_quality" -> {
+                    val requested = VideoQualityPreset.entries.find { it.name == payload.arg }
+                    if (requested != null) {
+                        setHostLiveQuality(requested)
+                    }
+                }
+            }
         }
     }
 
@@ -968,9 +1106,11 @@ class StreamController(
         scope.launch {
             val settings = settingsRepository.settings.first()
             cachedSettings = settings
+            viewerDeviceId = settingsRepository.getOrCreateViewerDeviceId()
             viewerKeyPair = SignalCrypto.generateEphemeralKeyPair()
             viewerAesKey = null
             viewerRequestId = SignalCrypto.randomSessionId()
+            pendingPhotoChunks.clear()
 
             val targetUrl = when (state.mode) {
                 ConnectionMode.LOCAL_WIFI -> {
@@ -1025,6 +1165,7 @@ class StreamController(
                                 SignalingEnvelope(
                                     type = SignalTypes.JOIN_ROOM,
                                     requestId = viewerRequestId,
+                                    viewerDeviceId = viewerDeviceId,
                                     code = code,
                                     viewerName = settings.deviceName,
                                     deviceModel = Build.MODEL,
@@ -1077,6 +1218,7 @@ class StreamController(
                             SignalingEnvelope(
                                 type = SignalTypes.JOIN_ROOM,
                                 requestId = viewerRequestId,
+                                viewerDeviceId = viewerDeviceId,
                                 code = code,
                                 viewerName = settings.deviceName,
                                 deviceModel = Build.MODEL,
@@ -1123,6 +1265,7 @@ class StreamController(
                     SignalingEnvelope(
                         type = SignalTypes.PAIR_REQUEST,
                         requestId = viewerRequestId,
+                        viewerDeviceId = viewerDeviceId,
                         viewerName = settings.deviceName,
                         deviceModel = Build.MODEL,
                         codeProof = proof,
@@ -1208,6 +1351,52 @@ class StreamController(
                             payload.candidate
                         )
                     }
+                    "host_state" -> {
+                        when (payload.command) {
+                            "lens" -> {
+                                val lens = CameraLensFacing.entries.find { it.name == payload.arg }
+                                if (lens != null) {
+                                    _viewerState.update { it.copy(hostLensFacing = lens) }
+                                }
+                            }
+                            "quality" -> {
+                                val q = VideoQualityPreset.entries.find { it.name == payload.arg }
+                                if (q != null) {
+                                    _viewerState.update { it.copy(activeQuality = q) }
+                                }
+                            }
+                        }
+                    }
+                    "photo_chunk" -> {
+                        if (payload.chunkId.isNotBlank() && payload.chunkTotal > 0) {
+                            val map = pendingPhotoChunks.getOrPut(payload.chunkId) { mutableMapOf() }
+                            map[payload.chunkIndex] = payload.data
+                            if (map.size >= payload.chunkTotal) {
+                                pendingPhotoChunks.remove(payload.chunkId)
+                                val assembled = (0 until payload.chunkTotal).joinToString("") { idx ->
+                                    map[idx].orEmpty()
+                                }
+                                val bytes = runCatching {
+                                    Base64.decode(assembled, Base64.DEFAULT)
+                                }.getOrNull()
+                                if (bytes != null && bytes.isNotEmpty()) {
+                                    val photo = SharedGalleryPhoto(
+                                        id = payload.chunkId,
+                                        title = payload.arg.ifBlank { "Host Shared Photo" },
+                                        jpegBytes = bytes,
+                                        receivedAtMs = System.currentTimeMillis(),
+                                        isLocalCapture = false
+                                    )
+                                    _viewerState.update {
+                                        it.copy(
+                                            galleryPhotos = listOf(photo) + it.galleryPhotos,
+                                            snapshotMessage = "Received shared photo from Host"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1216,6 +1405,75 @@ class StreamController(
                 disconnectViewerInternal(ViewerStatus.ERROR, env.reason)
             }
         }
+    }
+
+    fun requestViewerSwitchCamera() {
+        if (_viewerState.value.status != ViewerStatus.STREAMING) return
+        sendEncryptedToHost(DecryptedRtcPayload(kind = "cmd", command = "switch_camera"))
+    }
+
+    fun requestViewerQuality(preset: VideoQualityPreset) {
+        if (_viewerState.value.status != ViewerStatus.STREAMING) return
+        _viewerState.update { it.copy(activeQuality = preset) }
+        sendEncryptedToHost(
+            DecryptedRtcPayload(kind = "cmd", command = "set_quality", arg = preset.name)
+        )
+    }
+
+    fun captureViewerSnapshot() {
+        val track = _viewerState.value.remoteVideoTrack ?: return
+        webRtcEngine.captureSnapshotFromTrack(track) { jpeg ->
+            scope.launch {
+                if (jpeg == null || jpeg.isEmpty()) {
+                    _viewerState.update { it.copy(snapshotMessage = "Unable to capture frame yet") }
+                    return@launch
+                }
+                val saved = withContext(Dispatchers.IO) { saveJpegToMediaStore(jpeg) }
+                val item = SharedGalleryPhoto(
+                    id = UUID.randomUUID().toString(),
+                    title = if (saved) "Live Capture (Saved to Gallery)" else "Live Capture",
+                    jpegBytes = jpeg,
+                    receivedAtMs = System.currentTimeMillis(),
+                    isLocalCapture = true
+                )
+                _viewerState.update {
+                    it.copy(
+                        galleryPhotos = listOf(item) + it.galleryPhotos,
+                        snapshotMessage = if (saved) "Snapshot saved to Gallery" else "Snapshot captured in Viewer Gallery"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearViewerSnapshotMessage() {
+        _viewerState.update { it.copy(snapshotMessage = null) }
+    }
+
+    private fun saveJpegToMediaStore(jpegBytes: ByteArray): Boolean {
+        return runCatching {
+            val resolver = context.contentResolver
+            val fileName = "EliteCamera_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(
+                        MediaStore.Images.Media.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_PICTURES}/EliteCamera"
+                    )
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            resolver.openOutputStream(uri)?.use { it.write(jpegBytes) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun startViewerWebRtc(settings: AppSettings) {

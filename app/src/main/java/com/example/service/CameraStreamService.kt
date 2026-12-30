@@ -43,6 +43,7 @@ class CameraStreamService : LifecycleService() {
         const val ACTION_START_HOST = "com.example.action.START_HOST"
         const val ACTION_STOP_HOST = "com.example.action.STOP_HOST"
         const val ACTION_SWITCH_CAMERA = "com.example.action.SWITCH_CAMERA"
+        const val ACTION_UPDATE_QUALITY = "com.example.action.UPDATE_QUALITY"
         const val EXTRA_INCLUDE_AUDIO = "extra_include_audio"
     }
 
@@ -70,6 +71,11 @@ class CameraStreamService : LifecycleService() {
                 startHostForeground(includeAudio)
             }
             ACTION_SWITCH_CAMERA -> {
+                if (isStreamingStarted) {
+                    bindCameraUseCases()
+                }
+            }
+            ACTION_UPDATE_QUALITY -> {
                 if (isStreamingStarted) {
                     bindCameraUseCases()
                 }
@@ -147,10 +153,12 @@ class CameraStreamService : LifecycleService() {
                 .requireLensFacing(lensFacing)
                 .build()
 
+            val targetPreset = controller.resolveActiveHostQuality()
+            val targetSize = Size(targetPreset.width, targetPreset.height)
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
-                        Size(1280, 720),
+                        targetSize,
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                     )
                 )
@@ -265,10 +273,12 @@ class CameraStreamService : LifecycleService() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.channel_streaming_name),
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
                 description = getString(R.string.channel_streaming_desc)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
             val manager = getSystemService(NotificationManager::class.java)
             manager?.createNotificationChannel(channel)
@@ -301,6 +311,7 @@ class CameraStreamService : LifecycleService() {
             .setContentTitle(getString(R.string.notif_streaming_title))
             .setContentText(contentText)
             .setOngoing(true)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPendingIntent)
             .addAction(
@@ -309,7 +320,7 @@ class CameraStreamService : LifecycleService() {
                 stopPendingIntent
             )
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
     }
 }

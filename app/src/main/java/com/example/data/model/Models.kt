@@ -15,11 +15,14 @@ enum class VideoQualityPreset(
     val width: Int,
     val height: Int,
     val fps: Int,
+    val minBitrateKbps: Int,
+    val startBitrateKbps: Int,
     val maxBitrateKbps: Int
 ) {
-    SD_480P_30("480p • 30 FPS", 640, 480, 30, 900),
-    HD_720P_30("720p HD • 30 FPS", 1280, 720, 30, 2200),
-    FHD_1080P_30("1080p FHD • 30 FPS", 1920, 1080, 30, 4200)
+    AUTO_SPEED("Auto (Wi-Fi FHD / Data HD)", 1280, 720, 30, 1200, 2200, 4500),
+    SD_480P_30("480p • 30 FPS", 640, 480, 30, 500, 850, 1400),
+    HD_720P_30("720p HD • 30 FPS", 1280, 720, 30, 1100, 1800, 3200),
+    FHD_1080P_30("1080p FHD • 30 FPS", 1920, 1080, 30, 2000, 3200, 5500)
 }
 
 enum class HostStatus(val label: String) {
@@ -55,6 +58,7 @@ data class PairingCodeState(
 
 data class PendingViewerRequest(
     val requestId: String,
+    val viewerDeviceId: String = "",
     val viewerName: String,
     val deviceModel: String,
     val endpointLabel: String,
@@ -85,3 +89,19 @@ data class DiscoveredHost(
     val hostAddress: String,
     val port: Int
 )
+
+data class SharedGalleryPhoto(
+    val id: String,
+    val title: String,
+    val jpegBytes: ByteArray,
+    val receivedAtMs: Long,
+    val isLocalCapture: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SharedGalleryPhoto) return false
+        return id == other.id && title == other.title && receivedAtMs == other.receivedAtMs
+    }
+
+    override fun hashCode(): Int = id.hashCode()
+}

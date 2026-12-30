@@ -258,6 +258,8 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onStartHost = viewModel::startHost,
                             onStopHost = viewModel::stopHost,
                             onSwitchLens = viewModel::switchCameraLens,
+                            onSetLiveQuality = viewModel::setHostLiveQuality,
+                            onSharePhotos = viewModel::shareHostPhotos,
                             onToggleAudio = viewModel::toggleHostAudio,
                             onRegenerateCode = viewModel::regeneratePairingCode,
                             onApproveViewer = viewModel::approveViewer,
@@ -275,7 +277,11 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onModeChange = viewModel::updateViewerMode,
                             onManualAddressChange = viewModel::updateManualHostAddress,
                             onConnect = viewModel::connectViewer,
-                            onDisconnect = viewModel::disconnectViewer
+                            onDisconnect = viewModel::disconnectViewer,
+                            onSwitchRemoteCamera = viewModel::requestViewerSwitchCamera,
+                            onSelectRemoteQuality = viewModel::requestViewerQuality,
+                            onCaptureSnapshot = viewModel::captureViewerSnapshot,
+                            onDismissSnapshotMessage = viewModel::clearViewerSnapshotMessage
                         )
                     }
                     composable<HistoryRoute> {
@@ -297,7 +303,8 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onUpdateVideoQuality = viewModel::updateVideoQuality,
                             onUpdatePairingExpiry = viewModel::updatePairingExpiry,
                             onUpdateRequireApproval = viewModel::updateRequireHostApproval,
-                            onUpdateAudioByDefault = viewModel::updateEnableAudioByDefault
+                            onUpdateAudioByDefault = viewModel::updateEnableAudioByDefault,
+                            onClearTrustedViewers = viewModel::clearTrustedViewers
                         )
                     }
                 }

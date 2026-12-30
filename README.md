@@ -15,7 +15,7 @@
    - **`aab_name`**: Output AAB base filename (default: `lit_camera`).
    - **`build_variant`**: `debug_and_release_aab`, `debug_only`, or `release_only`.
    - **`publish_to_release`**: Update **Releases -> Latest** (`true` / `false`).
-2. **Play Store Release Signing (Optional):** In GitHub **Settings -> Secrets and variables -> Actions**, add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` to generate signed release `.aab` bundles automatically.
+2. **Release / Play Store Signing (Optional):** In GitHub **Settings -> Secrets and variables -> Actions**, add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` to generate signed release `.apk` and `.aab` files automatically (without secrets, `apk/lit_camera.apk` is pre-signed with the debug key for instant mobile installation).
 3. **Workflow Write Permission:** Make sure GitHub **Settings -> Actions -> General -> Workflow permissions** is set to **Read and write permissions** so GitHub Actions can save `apk/lit_camera.apk` and `apk/lit_camera.zip` into the `apk/` folder.
 
 ---

@@ -14,6 +14,7 @@ data class SignalingEnvelope(
     val requestId: String = "",
     val hostId: String = "",
     val hostName: String = "",
+    val viewerDeviceId: String = "",
     val viewerName: String = "",
     val deviceModel: String = "",
     val code: String = "",
@@ -33,11 +34,17 @@ data class SignalingEnvelope(
 
 @Serializable
 data class DecryptedRtcPayload(
-    val kind: String, // "offer", "answer", "ice", "stats_ping", "stats_pong"
+    val kind: String, // "offer", "answer", "ice", "cmd", "host_state", "photo_chunk"
     val sdp: String = "",
     val sdpMid: String = "",
     val sdpMLineIndex: Int = 0,
     val candidate: String = "",
+    val command: String = "",
+    val arg: String = "",
+    val chunkId: String = "",
+    val chunkIndex: Int = 0,
+    val chunkTotal: Int = 0,
+    val data: String = "",
     val sentAtMs: Long = System.currentTimeMillis()
 )
 
