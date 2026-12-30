@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
-import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -31,9 +34,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.LinkOff
@@ -41,6 +46,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.WifiFind
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +75,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -76,9 +84,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.example.data.model.CameraLensFacing
 import com.example.data.model.ConnectionMode
 import com.example.data.model.DiscoveredHost
 import com.example.data.model.SharedGalleryPhoto
@@ -89,6 +101,7 @@ import com.example.service.ViewerSessionState
 import com.example.ui.components.StatusBadge
 import com.example.ui.components.TelemetryGrid
 import com.example.ui.components.TransportModeSelector
+import com.example.ui.components.WebRtcTextureVideoView
 import com.example.ui.theme.AmberPending
 import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.CrimsonAlert
@@ -100,8 +113,6 @@ import com.example.ui.theme.MidnightCardElevated
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.OutlineSteel
 import org.webrtc.EglBase
-import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
 @Composable
@@ -118,6 +129,8 @@ fun ViewerScreen(
     onDisconnect: () -> Unit,
     onSwitchRemoteCamera: () -> Unit = {},
     onSelectRemoteQuality: (VideoQualityPreset) -> Unit = {},
+    onRequestHostPhotos: () -> Unit = {},
+    onSavePhotoToGallery: (SharedGalleryPhoto) -> Unit = {},
     onCaptureSnapshot: () -> Unit = {},
     onDismissSnapshotMessage: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -544,9 +557,12 @@ fun ViewerScreen(
     if (showGalleryDialog) {
         ViewerGalleryDialog(
             photos = viewerState.galleryPhotos,
+            isStreaming = viewerState.status == ViewerStatus.STREAMING,
             previewPhoto = previewPhoto,
             onSelectPhoto = { previewPhoto = it },
             onClearPreview = { previewPhoto = null },
+            onRequestHostPhotos = onRequestHostPhotos,
+            onSavePhotoToGallery = onSavePhotoToGallery,
             onDismiss = {
                 previewPhoto = null
                 showGalleryDialog = false
@@ -594,7 +610,7 @@ private fun RemoteStreamControlsCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (viewerState.hostLensFacing.name == "BACK") "Use Front Cam" else "Use Rear Cam",
+                        text = if (viewerState.hostLensFacing == CameraLensFacing.BACK) "Use Front Cam" else "Use Rear Cam",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -728,9 +744,10 @@ private fun RemoteVideoViewport(
         ) {
             val track = viewerState.remoteVideoTrack
             if (track != null && (viewerState.status == ViewerStatus.STREAMING || viewerState.status == ViewerStatus.CONNECTING)) {
-                WebRtcVideoRenderer(
+                WebRtcTextureVideoView(
                     videoTrack = track,
                     eglBaseContext = eglBaseContext,
+                    fillScreen = false,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -823,6 +840,12 @@ private fun RemoteVideoViewport(
     }
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 private fun FullscreenVideoDialog(
     viewerState: ViewerSessionState,
@@ -835,6 +858,22 @@ private fun FullscreenVideoDialog(
     onDisconnect: () -> Unit
 ) {
     var showHud by remember { mutableStateOf(true) }
+    var fillScreen by remember { mutableStateOf(false) }
+    var isLandscape by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+
+    DisposableEffect(isLandscape) {
+        val prev = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (isLandscape) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        onDispose {
+            activity?.requestedOrientation = prev
+        }
+    }
 
     Dialog(
         onDismissRequest = onExitFullscreen,
@@ -843,6 +882,23 @@ private fun FullscreenVideoDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(dialogWindow) {
+            if (dialogWindow != null) {
+                WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+                val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose {
+                if (dialogWindow != null) {
+                    val controller = WindowInsetsControllerCompat(dialogWindow, dialogWindow.decorView)
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
         BackHandler { onExitFullscreen() }
         Box(
             modifier = Modifier
@@ -853,9 +909,10 @@ private fun FullscreenVideoDialog(
                     indication = null
                 ) { showHud = !showHud }
         ) {
-            WebRtcVideoRenderer(
+            WebRtcTextureVideoView(
                 videoTrack = videoTrack,
                 eglBaseContext = eglBaseContext,
+                fillScreen = fillScreen,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -874,19 +931,49 @@ private fun FullscreenVideoDialog(
                         accentColor = EmeraldLive,
                         isPulsing = true
                     )
-                    IconButton(
-                        onClick = onExitFullscreen,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            containerColor = ObsidianBackground.copy(alpha = 0.78f),
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier.testTag("exit_fullscreen_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FullscreenExit,
-                            contentDescription = "Exit fullscreen",
-                            modifier = Modifier.size(24.dp)
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconButton(
+                            onClick = { fillScreen = !fillScreen },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = ObsidianBackground.copy(alpha = 0.78f),
+                                contentColor = if (fillScreen) CyanSecondary else Color.White
+                            ),
+                            modifier = Modifier.testTag("toggle_fill_fullscreen_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AspectRatio,
+                                contentDescription = if (fillScreen) "Fit video" else "Fill screen",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { isLandscape = !isLandscape },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = ObsidianBackground.copy(alpha = 0.78f),
+                                contentColor = if (isLandscape) CyanSecondary else Color.White
+                            ),
+                            modifier = Modifier.testTag("toggle_landscape_fullscreen_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ScreenRotation,
+                                contentDescription = "Rotate fullscreen",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onExitFullscreen,
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = ObsidianBackground.copy(alpha = 0.78f),
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("exit_fullscreen_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FullscreenExit,
+                                contentDescription = "Exit fullscreen",
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                 }
 
@@ -940,7 +1027,7 @@ private fun FullscreenVideoDialog(
                         ) {
                             Icon(Icons.Rounded.Cameraswitch, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Flip Cam")
+                            Text(if (viewerState.hostLensFacing == CameraLensFacing.BACK) "Front Cam" else "Rear Cam")
                         }
                         Button(
                             onClick = onCaptureSnapshot,
@@ -974,9 +1061,12 @@ private fun FullscreenVideoDialog(
 @Composable
 private fun ViewerGalleryDialog(
     photos: List<SharedGalleryPhoto>,
+    isStreaming: Boolean,
     previewPhoto: SharedGalleryPhoto?,
     onSelectPhoto: (SharedGalleryPhoto) -> Unit,
     onClearPreview: () -> Unit,
+    onRequestHostPhotos: () -> Unit,
+    onSavePhotoToGallery: (SharedGalleryPhoto) -> Unit,
     onDismiss: () -> Unit
 ) {
     Dialog(
@@ -1026,98 +1116,90 @@ private fun ViewerGalleryDialog(
                                 .background(ObsidianBackground)
                         )
                     }
-                } else if (photos.isEmpty()) {
-                    Text(
-                        text = "No snapshots or shared photos yet. Tap Snapshot during live stream or ask Host to share selected photos.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Button(
+                        onClick = { onSavePhotoToGallery(previewPhoto) },
+                        enabled = !previewPhoto.isSavedToDevice,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EmeraldLive,
+                            contentColor = ObsidianBackground
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (previewPhoto.isSavedToDevice) "Saved to Phone Gallery" else "Save to Phone Gallery",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 } else {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(photos, key = { it.id }) { photo ->
-                            val thumb = remember(photo.id) {
-                                BitmapFactory.decodeByteArray(photo.jpegBytes, 0, photo.jpegBytes.size)?.asImageBitmap()
-                            }
-                            Card(
-                                modifier = Modifier
-                                    .width(150.dp)
-                                    .clickable { onSelectPhoto(photo) },
-                                shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(containerColor = MidnightCardElevated),
-                                border = BorderStroke(1.dp, OutlineSteel)
-                            ) {
-                                Column {
-                                    if (thumb != null) {
-                                        Image(
-                                            bitmap = thumb,
-                                            contentDescription = photo.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(110.dp)
+                    if (isStreaming) {
+                        Button(
+                            onClick = {
+                                onRequestHostPhotos()
+                                onDismiss()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("request_host_photos_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary)
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Request Photos from Host Phone")
+                        }
+                    }
+                    if (photos.isEmpty()) {
+                        Text(
+                            text = "No snapshots or shared photos yet. Tap Snapshot during live stream or tap Request Photos from Host Phone above.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(photos, key = { it.id }) { photo ->
+                                val thumb = remember(photo.id) {
+                                    BitmapFactory.decodeByteArray(photo.jpegBytes, 0, photo.jpegBytes.size)?.asImageBitmap()
+                                }
+                                Card(
+                                    modifier = Modifier
+                                        .width(150.dp)
+                                        .clickable { onSelectPhoto(photo) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = CardDefaults.cardColors(containerColor = MidnightCardElevated),
+                                    border = BorderStroke(1.dp, OutlineSteel)
+                                ) {
+                                    Column {
+                                        if (thumb != null) {
+                                            Image(
+                                                bitmap = thumb,
+                                                contentDescription = photo.title,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(110.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = photo.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(8.dp)
                                         )
                                     }
-                                    Text(
-                                        text = photo.title,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(8.dp)
-                                    )
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun WebRtcVideoRenderer(
-    videoTrack: VideoTrack,
-    eglBaseContext: EglBase.Context,
-    modifier: Modifier = Modifier
-) {
-    var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-
-    AndroidView(
-        factory = { ctx ->
-            SurfaceViewRenderer(ctx).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                init(eglBaseContext, null)
-                setMirror(false)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                setEnableHardwareScaler(true)
-                rendererRef = this
-            }
-        },
-        modifier = modifier
-    )
-
-    DisposableEffect(videoTrack, rendererRef) {
-        val renderer = rendererRef
-        if (renderer != null) {
-            videoTrack.setEnabled(true)
-            videoTrack.addSink(renderer)
-        }
-        onDispose {
-            if (renderer != null) {
-                runCatching { videoTrack.removeSink(renderer) }
-                runCatching { renderer.clearImage() }
-            }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { rendererRef?.release() }
-            rendererRef = null
         }
     }
 }

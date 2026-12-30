@@ -260,6 +260,8 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onSwitchLens = viewModel::switchCameraLens,
                             onSetLiveQuality = viewModel::setHostLiveQuality,
                             onSharePhotos = viewModel::shareHostPhotos,
+                            onDismissPhotoRequest = viewModel::dismissHostPhotoRequest,
+                            onUpdatePhotoShareLimit = viewModel::updateHostPhotoShareLimit,
                             onToggleAudio = viewModel::toggleHostAudio,
                             onRegenerateCode = viewModel::regeneratePairingCode,
                             onApproveViewer = viewModel::approveViewer,
@@ -280,6 +282,8 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onDisconnect = viewModel::disconnectViewer,
                             onSwitchRemoteCamera = viewModel::requestViewerSwitchCamera,
                             onSelectRemoteQuality = viewModel::requestViewerQuality,
+                            onRequestHostPhotos = viewModel::requestPhotosFromHost,
+                            onSavePhotoToGallery = viewModel::saveViewerPhotoToGallery,
                             onCaptureSnapshot = viewModel::captureViewerSnapshot,
                             onDismissSnapshotMessage = viewModel::clearViewerSnapshotMessage
                         )
@@ -304,6 +308,8 @@ fun EliteCameraRoot(viewModel: MainViewModel) {
                             onUpdatePairingExpiry = viewModel::updatePairingExpiry,
                             onUpdateRequireApproval = viewModel::updateRequireHostApproval,
                             onUpdateAudioByDefault = viewModel::updateEnableAudioByDefault,
+                            onUpdatePhotoShareLimit = viewModel::updateHostPhotoShareLimit,
+                            onRemoveTrustedViewer = viewModel::removeTrustedViewer,
                             onClearTrustedViewers = viewModel::clearTrustedViewers
                         )
                     }

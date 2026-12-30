@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ConnectionMode
+import com.example.data.model.TrustedViewerDevice
 import com.example.data.model.VideoQualityPreset
 import com.example.signaling.MqttWebSocketSignalingClient
 import kotlinx.coroutines.flow.Flow
@@ -26,6 +27,7 @@ data class AppSettings(
     val deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
     val viewerDeviceId: String = "",
     val trustedViewerIds: Set<String> = emptySet(),
+    val trustedViewerDevices: List<TrustedViewerDevice> = emptyList(),
     val defaultMode: ConnectionMode = ConnectionMode.LOCAL_WIFI,
     val remoteSignalingUrl: String = MqttWebSocketSignalingClient.DEFAULT_PRIMARY_BROKER,
     val localServerPort: Int = 8443,
@@ -36,7 +38,8 @@ data class AppSettings(
     val videoQuality: VideoQualityPreset = VideoQualityPreset.AUTO_SPEED,
     val pairingExpirySeconds: Int = 0,
     val requireHostApproval: Boolean = true,
-    val enableAudioByDefault: Boolean = false
+    val enableAudioByDefault: Boolean = false,
+    val hostPhotoShareLimit: Int = 0 // 0 = No Limit, 1 = 1 Photo, 10 = 10 Photos
 )
 
 class SettingsRepository(private val context: Context) {
@@ -45,6 +48,7 @@ class SettingsRepository(private val context: Context) {
         val DEVICE_NAME = stringPreferencesKey("device_name")
         val VIEWER_DEVICE_ID = stringPreferencesKey("viewer_device_id")
         val TRUSTED_VIEWER_IDS = stringSetPreferencesKey("trusted_viewer_ids")
+        val TRUSTED_VIEWER_RECORDS = stringSetPreferencesKey("trusted_viewer_records")
         val DEFAULT_MODE = stringPreferencesKey("default_mode")
         val REMOTE_SIGNALING_URL = stringPreferencesKey("remote_signaling_url")
         val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
@@ -56,6 +60,7 @@ class SettingsRepository(private val context: Context) {
         val PAIRING_EXPIRY_SECONDS = intPreferencesKey("pairing_expiry_seconds")
         val REQUIRE_HOST_APPROVAL = booleanPreferencesKey("require_host_approval")
         val ENABLE_AUDIO = booleanPreferencesKey("enable_audio")
+        val HOST_PHOTO_SHARE_LIMIT = intPreferencesKey("host_photo_share_limit")
     }
 
     companion object {
@@ -73,14 +78,35 @@ class SettingsRepository(private val context: Context) {
                 trimmed
             }
         }
+        fun encodeTrustedRecord(device: TrustedViewerDevice): String {
+            val safeName = device.viewerName.replace("|", " ").trim().ifBlank { "Trusted Viewer" }
+            val safeModel = device.deviceModel.replace("|", " ").trim().ifBlank { "Android" }
+            return "${device.deviceId}|$safeName|$safeModel|${device.approvedAtMs}"
+        }
+
+        fun decodeTrustedRecord(raw: String): TrustedViewerDevice? {
+            val parts = raw.split("|")
+            if (parts.isEmpty() || parts[0].isBlank()) return null
+            return TrustedViewerDevice(
+                deviceId = parts[0],
+                viewerName = parts.getOrNull(1).orEmpty().ifBlank { "Trusted Viewer" },
+                deviceModel = parts.getOrNull(2).orEmpty().ifBlank { "Android" },
+                approvedAtMs = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+            )
+        }
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
         val default = AppSettings()
+        val records = (prefs[Keys.TRUSTED_VIEWER_RECORDS] ?: emptySet())
+            .mapNotNull(::decodeTrustedRecord)
+            .sortedByDescending { it.approvedAtMs }
+        val ids = (prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()) + records.map { it.deviceId }
         AppSettings(
             deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: default.deviceName,
             viewerDeviceId = prefs[Keys.VIEWER_DEVICE_ID].orEmpty(),
-            trustedViewerIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet(),
+            trustedViewerIds = ids,
+            trustedViewerDevices = records,
             defaultMode = prefs[Keys.DEFAULT_MODE]?.let { name ->
                 ConnectionMode.entries.find { it.name == name }
             } ?: default.defaultMode,
@@ -96,7 +122,8 @@ class SettingsRepository(private val context: Context) {
             } ?: default.videoQuality,
             pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: default.pairingExpirySeconds,
             requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: default.requireHostApproval,
-            enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: default.enableAudioByDefault
+            enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: default.enableAudioByDefault,
+            hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: default.hostPhotoShareLimit
         )
     }
 
@@ -110,17 +137,44 @@ class SettingsRepository(private val context: Context) {
         return generated
     }
 
-    suspend fun trustViewerDevice(viewerDeviceId: String) {
+    suspend fun trustViewerDevice(
+        viewerDeviceId: String,
+        viewerName: String = "Trusted Viewer",
+        deviceModel: String = "Android"
+    ) {
+        if (viewerDeviceId.isBlank()) return
+        val record = TrustedViewerDevice(
+            deviceId = viewerDeviceId,
+            viewerName = viewerName,
+            deviceModel = deviceModel,
+            approvedAtMs = System.currentTimeMillis()
+        )
+        context.settingsDataStore.edit { prefs ->
+            val currentIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()
+            prefs[Keys.TRUSTED_VIEWER_IDS] = currentIds + viewerDeviceId
+            val currentRecords = (prefs[Keys.TRUSTED_VIEWER_RECORDS] ?: emptySet())
+                .filterNot { it.startsWith("$viewerDeviceId|") }
+                .toSet()
+            prefs[Keys.TRUSTED_VIEWER_RECORDS] = currentRecords + encodeTrustedRecord(record)
+        }
+    }
+
+    suspend fun removeTrustedViewer(viewerDeviceId: String) {
         if (viewerDeviceId.isBlank()) return
         context.settingsDataStore.edit { prefs ->
-            val current = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()
-            prefs[Keys.TRUSTED_VIEWER_IDS] = current + viewerDeviceId
+            val currentIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()
+            prefs[Keys.TRUSTED_VIEWER_IDS] = currentIds - viewerDeviceId
+            val currentRecords = (prefs[Keys.TRUSTED_VIEWER_RECORDS] ?: emptySet())
+                .filterNot { it.startsWith("$viewerDeviceId|") }
+                .toSet()
+            prefs[Keys.TRUSTED_VIEWER_RECORDS] = currentRecords
         }
     }
 
     suspend fun clearTrustedViewers() {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.TRUSTED_VIEWER_IDS] = emptySet()
+            prefs[Keys.TRUSTED_VIEWER_RECORDS] = emptySet()
         }
     }
 
@@ -144,7 +198,8 @@ class SettingsRepository(private val context: Context) {
                 } ?: VideoQualityPreset.AUTO_SPEED,
                 pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: 0,
                 requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: true,
-                enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: false
+                enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: false,
+                hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: 0
             )
             val updated = transform(current)
             prefs[Keys.DEVICE_NAME] = updated.deviceName
@@ -163,6 +218,10 @@ class SettingsRepository(private val context: Context) {
             }
             prefs[Keys.REQUIRE_HOST_APPROVAL] = updated.requireHostApproval
             prefs[Keys.ENABLE_AUDIO] = updated.enableAudioByDefault
+            prefs[Keys.HOST_PHOTO_SHARE_LIMIT] = when (updated.hostPhotoShareLimit) {
+                1, 10 -> updated.hostPhotoShareLimit
+                else -> 0
+            }
         }
     }
 }

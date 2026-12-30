@@ -198,27 +198,72 @@ class WebRtcEngine(private val context: Context) {
     }
 
     private fun tuneSdpBitrates(sdp: String, quality: VideoQualityPreset): String {
-        val lines = sdp.split("\r\n").toMutableList()
-        val out = ArrayList<String>(lines.size + 4)
+        val lines = sdp.split("\r\n")
+        val out = ArrayList<String>(lines.size + 8)
         var inVideoSection = false
+        var addedBandwidth = false
+        val bitrateParams =
+            "x-google-min-bitrate=${quality.minBitrateKbps};x-google-start-bitrate=${quality.startBitrateKbps};x-google-max-bitrate=${quality.maxBitrateKbps}"
+
+        // Collect payload types that already have an a=fmtp line inside m=video
+        val existingFmtpPts = HashSet<String>()
+        val targetCodecPts = LinkedHashSet<String>()
+        var scanVideo = false
+        for (line in lines) {
+            when {
+                line.startsWith("m=video") -> scanVideo = true
+                line.startsWith("m=") -> scanVideo = false
+                scanVideo && line.startsWith("a=fmtp:") -> {
+                    val pt = line.removePrefix("a=fmtp:").substringBefore(" ")
+                    existingFmtpPts.add(pt)
+                }
+                scanVideo && line.startsWith("a=rtpmap:") -> {
+                    val rest = line.removePrefix("a=rtpmap:")
+                    val pt = rest.substringBefore(" ")
+                    val codec = rest.substringAfter(" ").uppercase()
+                    if (codec.startsWith("VP8/") || codec.startsWith("VP9/") || codec.startsWith("H264/")) {
+                        targetCodecPts.add(pt)
+                    }
+                }
+            }
+        }
+
         for (line in lines) {
             if (line.startsWith("m=video")) {
                 inVideoSection = true
+                addedBandwidth = false
                 out.add(line)
                 continue
             }
             if (line.startsWith("m=") && !line.startsWith("m=video")) {
                 inVideoSection = false
             }
+            if (inVideoSection && !addedBandwidth && line.startsWith("c=IN")) {
+                out.add(line)
+                out.add("b=AS:${quality.maxBitrateKbps}")
+                addedBandwidth = true
+                continue
+            }
+            if (inVideoSection && line.startsWith("b=AS:")) {
+                out.add("b=AS:${quality.maxBitrateKbps}")
+                addedBandwidth = true
+                continue
+            }
             if (inVideoSection && line.startsWith("a=fmtp:")) {
-                val extra = "x-google-min-bitrate=${quality.minBitrateKbps};x-google-start-bitrate=${quality.startBitrateKbps};x-google-max-bitrate=${quality.maxBitrateKbps}"
-                if (!line.contains("x-google-start-bitrate")) {
-                    out.add("$line;$extra")
+                val pt = line.removePrefix("a=fmtp:").substringBefore(" ")
+                if (targetCodecPts.contains(pt) && !line.contains("x-google-start-bitrate")) {
+                    out.add("$line;$bitrateParams")
                 } else {
                     out.add(line)
                 }
-            } else {
-                out.add(line)
+                continue
+            }
+            out.add(line)
+            if (inVideoSection && line.startsWith("a=rtpmap:")) {
+                val pt = line.removePrefix("a=rtpmap:").substringBefore(" ")
+                if (targetCodecPts.contains(pt) && !existingFmtpPts.contains(pt)) {
+                    out.add("a=fmtp:$pt $bitrateParams")
+                }
             }
         }
         return out.joinToString("\r\n")
@@ -301,6 +346,7 @@ class WebRtcEngine(private val context: Context) {
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
                 Log.d(TAG, "Remote answer applied")
+                applyVideoSenderParameters(pc, activeQualityPreset)
                 flushPendingIceCandidates(pc)
             }
 

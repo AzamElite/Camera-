@@ -75,7 +75,10 @@ data class HostSessionState(
     val serverEndpointLabel: String = "",
     val pendingRequest: PendingViewerRequest? = null,
     val connectedViewer: ConnectedViewerInfo? = null,
+    val viewerRequestedPhotos: Boolean = false,
     val sharedPhotosCount: Int = 0,
+    val isSendingPhotos: Boolean = false,
+    val sendingPhotosProgress: String = "",
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val errorMessage: String? = null,
     val sessionStartedAtMs: Long = 0L
@@ -150,11 +153,14 @@ class StreamController(
     private val pendingPhotoChunks = mutableMapOf<String, MutableMap<Int, String>>()
 
     private var cachedSettings: AppSettings = AppSettings()
+    private val trustedIdsMemory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     init {
         scope.launch {
             settingsRepository.settings.collect { settings ->
                 cachedSettings = settings
+                trustedIdsMemory.clear()
+                trustedIdsMemory.addAll(settings.trustedViewerIds)
                 if (_hostState.value.status == HostStatus.IDLE) {
                     _hostState.update {
                         it.copy(
@@ -266,34 +272,59 @@ class StreamController(
         }
     }
 
+    fun dismissHostPhotoRequest() {
+        _hostState.update { it.copy(viewerRequestedPhotos = false) }
+    }
+
     fun shareHostPhotosWithViewer(uris: List<Uri>) {
         val reqId = activeViewerRequestId ?: return
         if (uris.isEmpty()) return
+        val limit = cachedSettings.hostPhotoShareLimit
+        val selected = if (limit > 0) uris.take(limit) else uris
+        _hostState.update {
+            it.copy(
+                viewerRequestedPhotos = false,
+                isSendingPhotos = true,
+                sendingPhotosProgress = "0/${selected.size}"
+            )
+        }
         scope.launch {
-            uris.forEachIndexed { idx, uri ->
-                val jpegBytes = withContext(Dispatchers.IO) { compressUriToShareJpeg(uri) }
-                if (jpegBytes != null && jpegBytes.isNotEmpty()) {
-                    val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-                    val chunkSize = 14_000
-                    val chunks = b64.chunked(chunkSize)
-                    val chunkId = UUID.randomUUID().toString().take(8)
-                    val title = "Shared Photo ${idx + 1}"
-                    chunks.forEachIndexed { cIdx, piece ->
-                        sendEncryptedToViewer(
-                            reqId,
-                            DecryptedRtcPayload(
-                                kind = "photo_chunk",
-                                arg = title,
-                                chunkId = chunkId,
-                                chunkIndex = cIdx,
-                                chunkTotal = chunks.size,
-                                data = piece
+            try {
+                val baseNumber = _hostState.value.sharedPhotosCount
+                selected.forEachIndexed { idx, uri ->
+                    if (activeViewerRequestId != reqId) return@launch
+                    val jpegBytes = withContext(Dispatchers.IO) { compressUriToShareJpeg(uri) }
+                    if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                        val chunkSize = 14_000
+                        val chunks = b64.chunked(chunkSize)
+                        val chunkId = UUID.randomUUID().toString().take(8)
+                        val title = "Shared Photo ${baseNumber + idx + 1}"
+                        chunks.forEachIndexed { cIdx, piece ->
+                            if (activeViewerRequestId != reqId) return@launch
+                            sendEncryptedToViewer(
+                                reqId,
+                                DecryptedRtcPayload(
+                                    kind = "photo_chunk",
+                                    arg = title,
+                                    chunkId = chunkId,
+                                    chunkIndex = cIdx,
+                                    chunkTotal = chunks.size,
+                                    data = piece
+                                )
                             )
-                        )
-                        delay(45L)
+                            delay(40L)
+                        }
+                        _hostState.update {
+                            it.copy(
+                                sharedPhotosCount = it.sharedPhotosCount + 1,
+                                sendingPhotosProgress = "${idx + 1}/${selected.size}"
+                            )
+                        }
                     }
-                    _hostState.update { it.copy(sharedPhotosCount = it.sharedPhotosCount + 1) }
                 }
+            } finally {
+                _hostState.update { it.copy(isSendingPhotos = false, sendingPhotosProgress = "") }
             }
         }
     }
@@ -414,7 +445,9 @@ class StreamController(
             port = port,
             hostName = settings.deviceName,
             requireApproval = settings.requireHostApproval,
-            isTrustedViewer = { deviceId -> cachedSettings.trustedViewerIds.contains(deviceId) },
+            isTrustedViewer = { deviceId ->
+                trustedIdsMemory.contains(deviceId) || cachedSettings.trustedViewerIds.contains(deviceId)
+            },
             onServerReady = { boundPort ->
                 val nsdName = "EliteCam-${hostId.take(4)}"
                 nsdHelper.registerHostService(nsdName, boundPort)
@@ -650,7 +683,7 @@ class StreamController(
                 pendingViewerRequests[req.requestId] = req
                 pendingViewerPubKeys[req.requestId] = env.viewerPubKey
                 val isTrusted = env.viewerDeviceId.isNotBlank() &&
-                    cachedSettings.trustedViewerIds.contains(env.viewerDeviceId)
+                    (trustedIdsMemory.contains(env.viewerDeviceId) || cachedSettings.trustedViewerIds.contains(env.viewerDeviceId))
                 if (cachedSettings.requireHostApproval && !isTrusted) {
                     _hostState.update {
                         it.copy(status = HostStatus.APPROVAL_PENDING, pendingRequest = req)
@@ -678,7 +711,7 @@ class StreamController(
         }
     }
 
-    fun approvePendingViewer(requestId: String, rememberDevice: Boolean = false) {
+    fun approvePendingViewer(requestId: String, rememberDevice: Boolean = true) {
         val req = pendingViewerRequests[requestId] ?: return
         val viewerPubKey = pendingViewerPubKeys[requestId] ?: return
         if (_hostState.value.pairingCode.isExpired) {
@@ -686,8 +719,13 @@ class StreamController(
             return
         }
         if (rememberDevice && req.viewerDeviceId.isNotBlank()) {
+            trustedIdsMemory.add(req.viewerDeviceId)
             scope.launch {
-                settingsRepository.trustViewerDevice(req.viewerDeviceId)
+                settingsRepository.trustViewerDevice(
+                    viewerDeviceId = req.viewerDeviceId,
+                    viewerName = req.viewerName,
+                    deviceModel = req.deviceModel
+                )
             }
         }
 
@@ -905,6 +943,9 @@ class StreamController(
                         setHostLiveQuality(requested)
                     }
                 }
+                "request_photos" -> {
+                    _hostState.update { it.copy(viewerRequestedPhotos = true) }
+                }
             }
         }
     }
@@ -939,6 +980,7 @@ class StreamController(
                 it.copy(
                     status = HostStatus.WAITING_FOR_VIEWER,
                     connectedViewer = null,
+                    viewerRequestedPhotos = false,
                     telemetry = StreamTelemetry()
                 )
             }
@@ -1420,6 +1462,30 @@ class StreamController(
         )
     }
 
+    fun requestPhotosFromHost() {
+        if (_viewerState.value.status != ViewerStatus.STREAMING) return
+        sendEncryptedToHost(
+            DecryptedRtcPayload(kind = "cmd", command = "request_photos")
+        )
+        _viewerState.update {
+            it.copy(snapshotMessage = "Photo request sent to Host phone. Once Host selects photos, they appear in Gallery.")
+        }
+    }
+
+    fun saveViewerPhotoToGallery(photo: SharedGalleryPhoto) {
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { saveJpegToMediaStore(photo.jpegBytes) }
+            _viewerState.update { state ->
+                state.copy(
+                    galleryPhotos = state.galleryPhotos.map {
+                        if (it.id == photo.id && saved) it.copy(isSavedToDevice = true) else it
+                    },
+                    snapshotMessage = if (saved) "Saved to Phone Gallery (Pictures/EliteCamera)" else "Could not save photo to Gallery"
+                )
+            }
+        }
+    }
+
     fun captureViewerSnapshot() {
         val track = _viewerState.value.remoteVideoTrack ?: return
         webRtcEngine.captureSnapshotFromTrack(track) { jpeg ->
@@ -1434,7 +1500,8 @@ class StreamController(
                     title = if (saved) "Live Capture (Saved to Gallery)" else "Live Capture",
                     jpegBytes = jpeg,
                     receivedAtMs = System.currentTimeMillis(),
-                    isLocalCapture = true
+                    isLocalCapture = true,
+                    isSavedToDevice = saved
                 )
                 _viewerState.update {
                     it.copy(

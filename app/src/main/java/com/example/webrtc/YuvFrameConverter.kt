@@ -7,9 +7,12 @@ import java.nio.ByteBuffer
 
 object YuvFrameConverter {
 
+    private val rowScratch = ThreadLocal<ByteArray>()
+
     /**
      * Converts CameraX ImageProxy (ImageFormat.YUV_420_888) into a WebRTC VideoFrame backed by
-     * JavaI420Buffer. Caller must release the returned VideoFrame after onFrameCaptured().
+     * JavaI420Buffer. Uses bulk row copies into a reusable scratch array to avoid slow per-pixel
+     * ByteBuffer.get(index) calls that throttle mid-range devices to ~10 FPS.
      */
     fun toVideoFrame(image: ImageProxy): VideoFrame {
         val width = image.width
@@ -60,7 +63,13 @@ object YuvFrameConverter {
         )
     }
 
-    private val rowScratch = ThreadLocal<ByteArray>()
+    private fun ensureScratch(size: Int): ByteArray {
+        val current = rowScratch.get()
+        if (current != null && current.size >= size) return current
+        val allocated = ByteArray(size)
+        rowScratch.set(allocated)
+        return allocated
+    }
 
     private fun copyPlane(
         src: ByteBuffer,
@@ -73,14 +82,18 @@ object YuvFrameConverter {
     ) {
         val srcDup = src.duplicate()
         val dstDup = dst.duplicate()
-        var rowBytes = rowScratch.get()
-        if (rowBytes == null || rowBytes.size < width) {
-            rowBytes = ByteArray(width)
-            rowScratch.set(rowBytes)
-        }
-
         val srcLimit = srcDup.limit()
         val dstLimit = dstDup.limit()
+
+        val maxRowRead = if (srcPixelStride <= 1) {
+            width
+        } else {
+            ((width - 1) * srcPixelStride) + 1
+        }
+        val scratchSize = maxOf(width, maxRowRead)
+        val buffer = ensureScratch(scratchSize + width)
+        val outOffset = scratchSize
+
         for (row in 0 until height) {
             val srcOffset = row * srcRowStride
             val dstOffset = row * dstStride
@@ -90,22 +103,24 @@ object YuvFrameConverter {
             if (srcPixelStride == 1) {
                 val safeCount = minOf(width, srcLimit - srcOffset, dstLimit - dstOffset)
                 if (safeCount <= 0) break
-                srcDup.get(rowBytes, 0, safeCount)
+                srcDup.get(buffer, 0, safeCount)
                 dstDup.position(dstOffset)
-                dstDup.put(rowBytes, 0, safeCount)
+                dstDup.put(buffer, 0, safeCount)
             } else {
-                var colOffset = srcOffset
+                val availableSrc = minOf(maxRowRead, srcLimit - srcOffset)
+                if (availableSrc <= 0) break
+                srcDup.get(buffer, 0, availableSrc)
                 var copied = 0
-                for (col in 0 until width) {
-                    if (colOffset >= srcLimit) break
-                    rowBytes[col] = srcDup.get(colOffset)
-                    colOffset += srcPixelStride
+                var idx = 0
+                while (copied < width && idx < availableSrc) {
+                    buffer[outOffset + copied] = buffer[idx]
+                    idx += srcPixelStride
                     copied++
                 }
                 val safeDstCount = minOf(copied, dstLimit - dstOffset)
                 if (safeDstCount > 0) {
                     dstDup.position(dstOffset)
-                    dstDup.put(rowBytes, 0, safeDstCount)
+                    dstDup.put(buffer, outOffset, safeDstCount)
                 }
             }
         }

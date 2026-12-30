@@ -59,11 +59,13 @@ class MainViewModel(
 
     fun shareHostPhotos(uris: List<Uri>) = streamController.shareHostPhotosWithViewer(uris)
 
+    fun dismissHostPhotoRequest() = streamController.dismissHostPhotoRequest()
+
     fun toggleHostAudio(enabled: Boolean) = streamController.toggleHostAudio(enabled)
 
     fun regeneratePairingCode() = streamController.regeneratePairingCode()
 
-    fun approveViewer(requestId: String, rememberDevice: Boolean = false) =
+    fun approveViewer(requestId: String, rememberDevice: Boolean = true) =
         streamController.approvePendingViewer(requestId, rememberDevice)
 
     fun rejectViewer(requestId: String) = streamController.rejectPendingViewer(requestId)
@@ -87,6 +89,11 @@ class MainViewModel(
     fun requestViewerSwitchCamera() = streamController.requestViewerSwitchCamera()
 
     fun requestViewerQuality(preset: VideoQualityPreset) = streamController.requestViewerQuality(preset)
+
+    fun requestPhotosFromHost() = streamController.requestPhotosFromHost()
+
+    fun saveViewerPhotoToGallery(photo: com.example.data.model.SharedGalleryPhoto) =
+        streamController.saveViewerPhotoToGallery(photo)
 
     fun captureViewerSnapshot() = streamController.captureViewerSnapshot()
 
@@ -161,6 +168,18 @@ class MainViewModel(
     fun updateEnableAudioByDefault(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.updateSettings { it.copy(enableAudioByDefault = enabled) }
+        }
+    }
+
+    fun updateHostPhotoShareLimit(limit: Int) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(hostPhotoShareLimit = limit) }
+        }
+    }
+
+    fun removeTrustedViewer(viewerDeviceId: String) {
+        viewModelScope.launch {
+            settingsRepository.removeTrustedViewer(viewerDeviceId)
         }
     }
 

@@ -74,6 +74,8 @@ fun SettingsScreen(
     onUpdatePairingExpiry: (Int) -> Unit,
     onUpdateRequireApproval: (Boolean) -> Unit,
     onUpdateAudioByDefault: (Boolean) -> Unit,
+    onUpdatePhotoShareLimit: (Int) -> Unit = {},
+    onRemoveTrustedViewer: (String) -> Unit = {},
     onClearTrustedViewers: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -417,6 +419,42 @@ fun SettingsScreen(
                             }
                         }
 
+                        Text(
+                            text = "HOST PHOTO SHARING LIMIT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanSecondary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(1 to "1 Photo", 10 to "10 Photos", 0 to "No Limit").forEach { (limit, label) ->
+                                val selected = settings.hostPhotoShareLimit == limit
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onUpdatePhotoShareLimit(limit) }
+                                        .testTag("settings_photo_limit_$limit"),
+                                    color = if (selected) CobaltPrimary else MidnightCardElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) CyanSecondary else OutlineSteel
+                                    )
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = Color.White,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -424,19 +462,58 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Trusted Viewer Devices (${settings.trustedViewerIds.size})",
+                                    text = "Saved Trusted Devices (${settings.trustedViewerDevices.size.coerceAtLeast(settings.trustedViewerIds.size)})",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = Color.White
                                 )
                                 Text(
-                                    text = "Trusted phones reconnect with pairing code without repeated approval prompts",
+                                    text = "Approved phones save their model history and reconnect automatically without approval pop-ups",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             if (settings.trustedViewerIds.isNotEmpty()) {
                                 TextButton(onClick = onClearTrustedViewers) {
-                                    Text("Clear")
+                                    Text("Clear All")
+                                }
+                            }
+                        }
+
+                        if (settings.trustedViewerDevices.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                settings.trustedViewerDevices.forEach { device ->
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MidnightCardElevated,
+                                        border = BorderStroke(1.dp, OutlineSteel)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = device.viewerName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = Color.White
+                                                )
+                                                Text(
+                                                    text = "Model: ${device.deviceModel} • Auto-Allowed",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = CyanSecondary
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = { onRemoveTrustedViewer(device.deviceId) }
+                                            ) {
+                                                Text("Remove")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

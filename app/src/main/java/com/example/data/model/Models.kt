@@ -90,17 +90,26 @@ data class DiscoveredHost(
     val port: Int
 )
 
+data class TrustedViewerDevice(
+    val deviceId: String,
+    val viewerName: String,
+    val deviceModel: String,
+    val approvedAtMs: Long
+)
+
 data class SharedGalleryPhoto(
     val id: String,
     val title: String,
     val jpegBytes: ByteArray,
     val receivedAtMs: Long,
-    val isLocalCapture: Boolean = false
+    val isLocalCapture: Boolean = false,
+    val isSavedToDevice: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SharedGalleryPhoto) return false
-        return id == other.id && title == other.title && receivedAtMs == other.receivedAtMs
+        return id == other.id && title == other.title && receivedAtMs == other.receivedAtMs &&
+            isSavedToDevice == other.isSavedToDevice
     }
 
     override fun hashCode(): Int = id.hashCode()

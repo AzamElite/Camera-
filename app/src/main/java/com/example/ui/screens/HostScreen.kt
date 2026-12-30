@@ -115,6 +115,8 @@ fun HostScreen(
     onSwitchLens: () -> Unit,
     onSetLiveQuality: (VideoQualityPreset) -> Unit,
     onSharePhotos: (List<Uri>) -> Unit,
+    onDismissPhotoRequest: () -> Unit = {},
+    onUpdatePhotoShareLimit: (Int) -> Unit = {},
     onToggleAudio: (Boolean) -> Unit,
     onRegenerateCode: () -> Unit,
     onApproveViewer: (String, Boolean) -> Unit,
@@ -136,11 +138,39 @@ fun HostScreen(
     var permissionError by remember { mutableStateOf<String?>(null) }
     var copiedNotice by remember { mutableStateOf(false) }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5)
+    val singlePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onSharePhotos(listOf(uri))
+        }
+    }
+
+    val tenPhotosLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->
         if (uris.isNotEmpty()) {
             onSharePhotos(uris)
+        }
+    }
+
+    val unlimitedPhotosLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onSharePhotos(uris)
+        }
+    }
+
+    fun launchHostPhotoPicker() {
+        when (settings.hostPhotoShareLimit) {
+            1 -> singlePhotoLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+            10 -> tenPhotosLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+            else -> unlimitedPhotosLauncher.launch("image/*")
         }
     }
 
@@ -283,6 +313,65 @@ fun HostScreen(
                         onTrustAndApprove = { onApproveViewer(req.requestId, true) },
                         onReject = { onRejectViewer(req.requestId) }
                     )
+                }
+            }
+
+            // Incoming Viewer Request for Photos (consented Photo Picker)
+            if (hostState.viewerRequestedPhotos && hostState.connectedViewer != null) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MidnightCardElevated,
+                        border = BorderStroke(1.5.dp, AmberPending)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "VIEWER REQUESTED PHOTOS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberPending
+                            )
+                            Text(
+                                text = "${hostState.connectedViewer.viewerName} asked to view photos. Pick the photos you want to share securely.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismissPhotoRequest,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, OutlineSteel)
+                                ) {
+                                    Text("Ignore", color = Color.White)
+                                }
+                                Button(
+                                    onClick = ::launchHostPhotoPicker,
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .height(48.dp)
+                                        .testTag("host_pick_requested_photos_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CyanSecondary,
+                                        contentColor = ObsidianBackground
+                                    )
+                                ) {
+                                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Pick & Share", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -517,12 +606,45 @@ fun HostScreen(
                                     }
                                 }
                             }
+                            Text(
+                                text = "PHOTO SHARE LIMIT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSecondary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(1 to "1 Photo", 10 to "10 Photos", 0 to "No Limit").forEach { (limit, label) ->
+                                    val selected = settings.hostPhotoShareLimit == limit
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onUpdatePhotoShareLimit(limit) }
+                                            .testTag("host_photo_limit_$limit"),
+                                        color = if (selected) CobaltPrimary else MidnightCardElevated,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) CyanSecondary else OutlineSteel
+                                        )
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             OutlinedButton(
-                                onClick = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
+                                onClick = ::launchHostPhotoPicker,
+                                enabled = !hostState.isSendingPhotos,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -538,10 +660,12 @@ fun HostScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (hostState.sharedPhotosCount > 0) {
-                                        "Share More Photos (${hostState.sharedPhotosCount} sent)"
-                                    } else {
-                                        "Share Selected Photos with Viewer"
+                                    text = when {
+                                        hostState.isSendingPhotos -> "Sending Photos (${hostState.sendingPhotosProgress})…"
+                                        hostState.sharedPhotosCount > 0 -> "Share More Photos (${hostState.sharedPhotosCount} sent)"
+                                        settings.hostPhotoShareLimit == 1 -> "Pick 1 Photo to Share"
+                                        settings.hostPhotoShareLimit == 10 -> "Pick up to 10 Photos"
+                                        else -> "Pick Any Photos (No Limit)"
                                     },
                                     color = Color.White
                                 )
@@ -947,7 +1071,26 @@ private fun HostApprovalPromptCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "Approving remembers this phone (${request.deviceModel}) so it won't ask again next time it reconnects with your code.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onTrustAndApprove,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("trust_viewer_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive, contentColor = ObsidianBackground)
+                ) {
+                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Approve & Remember Device", fontWeight = FontWeight.Bold)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -966,34 +1109,20 @@ private fun HostApprovalPromptCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Decline")
                     }
-                    Button(
+                    OutlinedButton(
                         onClick = onApproveOnce,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
                             .testTag("approve_viewer_button"),
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive, contentColor = ObsidianBackground)
+                        border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanSecondary)
                     ) {
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Approve", fontWeight = FontWeight.Bold)
+                        Text("Allow Once")
                     }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onTrustAndApprove,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("trust_viewer_button"),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanSecondary)
-                ) {
-                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Approve & Trust Device (No Future Prompt)")
                 }
             }
         }

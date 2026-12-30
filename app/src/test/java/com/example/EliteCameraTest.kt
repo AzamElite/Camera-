@@ -392,4 +392,20 @@ class EliteCameraTest {
             server.stop(300)
         }
     }
+
+    @Test
+    fun `trusted viewer device record encodes and decodes name model and timestamp cleanly`() {
+        val original = com.example.data.model.TrustedViewerDevice(
+            deviceId = "dev-123",
+            viewerName = "Azam | Phone",
+            deviceModel = "Xiaomi 2312BPC51H",
+            approvedAtMs = 1767000000000L
+        )
+        val encoded = SettingsRepository.encodeTrustedRecord(original)
+        val decoded = SettingsRepository.decodeTrustedRecord(encoded)
+        assertEquals("dev-123", decoded?.deviceId)
+        assertEquals("Azam   Phone", decoded?.viewerName)
+        assertEquals("Xiaomi 2312BPC51H", decoded?.deviceModel)
+        assertEquals(1767000000000L, decoded?.approvedAtMs)
+    }
 }
