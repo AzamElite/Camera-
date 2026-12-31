@@ -18,6 +18,7 @@ import androidx.camera.core.Preview
 import androidx.core.content.ContextCompat
 import com.example.data.local.ConnectionHistoryEntity
 import com.example.data.local.ConnectionHistoryRepository
+import com.example.data.local.SharedFolderHelper
 import com.example.data.model.CameraLensFacing
 import com.example.data.model.ConnectedViewerInfo
 import com.example.data.model.ConnectionMode
@@ -26,8 +27,10 @@ import com.example.data.model.HostStatus
 import com.example.data.model.PairingCodeState
 import com.example.data.model.PendingViewerRequest
 import com.example.data.model.SessionRole
+import com.example.data.model.SharedFolderPhotoItem
 import com.example.data.model.SharedGalleryPhoto
 import com.example.data.model.StreamTelemetry
+import com.example.data.model.TrustedViewerDevice
 import com.example.data.model.VideoQualityPreset
 import com.example.data.model.ViewerStatus
 import com.example.data.settings.AppSettings
@@ -94,6 +97,12 @@ data class ViewerSessionState(
     val hostLensFacing: CameraLensFacing = CameraLensFacing.BACK,
     val activeQuality: VideoQualityPreset = VideoQualityPreset.AUTO_SPEED,
     val galleryPhotos: List<SharedGalleryPhoto> = emptyList(),
+    val hostSharedFolderName: String = "",
+    val hostFolderItems: List<SharedFolderPhotoItem> = emptyList(),
+    val canSwitchRemoteCamera: Boolean = true,
+    val canChangeRemoteQuality: Boolean = true,
+    val canBrowseSharedFolder: Boolean = true,
+    val isLoadingFolder: Boolean = false,
     val snapshotMessage: String? = null,
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val remoteVideoTrack: VideoTrack? = null,
@@ -139,6 +148,7 @@ class StreamController(
 
     private var hostId: String = SignalCrypto.randomSessionId().take(12)
     private var activeViewerRequestId: String? = null
+    private var activeViewerDeviceId: String? = null
     private var hostAesKey: ByteArray? = null
     private var hostRemoteKeyPair: KeyPair? = null
     private var pendingViewerPubKeys = mutableMapOf<String, String>()
@@ -154,6 +164,7 @@ class StreamController(
 
     private var cachedSettings: AppSettings = AppSettings()
     private val trustedIdsMemory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val trustedDevicesMemory = java.util.concurrent.ConcurrentHashMap<String, TrustedViewerDevice>()
 
     init {
         scope.launch {
@@ -161,6 +172,8 @@ class StreamController(
                 cachedSettings = settings
                 trustedIdsMemory.clear()
                 trustedIdsMemory.addAll(settings.trustedViewerIds)
+                trustedDevicesMemory.clear()
+                settings.trustedViewerDevices.forEach { trustedDevicesMemory[it.deviceId] = it }
                 if (_hostState.value.status == HostStatus.IDLE) {
                     _hostState.update {
                         it.copy(
@@ -170,7 +183,12 @@ class StreamController(
                     }
                 }
                 if (_viewerState.value.status == ViewerStatus.IDLE) {
-                    _viewerState.update { it.copy(mode = settings.defaultMode) }
+                    _viewerState.update {
+                        it.copy(
+                            mode = settings.defaultMode,
+                            pairingCodeInput = it.pairingCodeInput.ifBlank { settings.lastViewerPairingCode }
+                        )
+                    }
                 }
             }
         }
@@ -329,6 +347,84 @@ class StreamController(
         }
     }
 
+    fun setHostSharedFolder(treeUri: Uri) {
+        runCatching {
+            val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+        }
+        val name = SharedFolderHelper.resolveFolderDisplayName(context, treeUri)
+        val uriStr = treeUri.toString()
+        scope.launch {
+            settingsRepository.setSharedFolder(uriStr, name)
+            activeViewerRequestId?.let { reqId ->
+                sendEncryptedToViewer(
+                    reqId,
+                    DecryptedRtcPayload(kind = "host_state", command = "shared_folder", arg = name)
+                )
+            }
+        }
+    }
+
+    fun clearHostSharedFolder() {
+        val old = cachedSettings.sharedFolderUri
+        if (old.isNotBlank()) {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(old),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        scope.launch {
+            settingsRepository.clearSharedFolder()
+            activeViewerRequestId?.let { reqId ->
+                sendEncryptedToViewer(
+                    reqId,
+                    DecryptedRtcPayload(kind = "host_state", command = "shared_folder", arg = "")
+                )
+            }
+        }
+    }
+
+    fun notifyTrustedPermissionsUpdated(
+        deviceId: String,
+        canSwitchCamera: Boolean,
+        canChangeQuality: Boolean,
+        canAccessSharedFolder: Boolean
+    ) {
+        trustedDevicesMemory[deviceId]?.let { existing ->
+            trustedDevicesMemory[deviceId] = existing.copy(
+                canSwitchCamera = canSwitchCamera,
+                canChangeQuality = canChangeQuality,
+                canAccessSharedFolder = canAccessSharedFolder
+            )
+        }
+        val reqId = activeViewerRequestId
+        if (reqId != null && activeViewerDeviceId == deviceId) {
+            sendEncryptedToViewer(
+                reqId,
+                DecryptedRtcPayload(
+                    kind = "host_state",
+                    command = "permissions",
+                    arg = "$canSwitchCamera,$canChangeQuality,$canAccessSharedFolder"
+                )
+            )
+            sendEncryptedToViewer(
+                reqId,
+                DecryptedRtcPayload(
+                    kind = "host_state",
+                    command = "shared_folder",
+                    arg = if (canAccessSharedFolder) cachedSettings.sharedFolderName else ""
+                )
+            )
+        }
+    }
+
+    private fun activeViewerPermissions(): TrustedViewerDevice? {
+        val devId = activeViewerDeviceId ?: return null
+        return trustedDevicesMemory[devId]
+    }
+
     private fun compressUriToShareJpeg(uri: Uri): ByteArray? {
         return runCatching {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -364,10 +460,13 @@ class StreamController(
         if (_hostState.value.status == HostStatus.IDLE) return
         val settings = cachedSettings
         val code = PairingCodeGenerator.generateSixDigitCode()
-        val expiresAt = if (settings.pairingExpirySeconds > 0) {
-            System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
-        } else {
+        if (settings.useFixedPairingCode) {
+            scope.launch { settingsRepository.savePermanentPairingCode(code) }
+        }
+        val expiresAt = if (settings.useFixedPairingCode || settings.pairingExpirySeconds <= 0) {
             Long.MAX_VALUE
+        } else {
+            System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
         }
 
         _hostState.update {
@@ -375,7 +474,7 @@ class StreamController(
                 pairingCode = PairingCodeState(
                     code = code,
                     expiresAtMs = expiresAt,
-                    remainingSeconds = settings.pairingExpirySeconds,
+                    remainingSeconds = if (expiresAt == Long.MAX_VALUE) 0 else settings.pairingExpirySeconds,
                     isExpired = false
                 ),
                 errorMessage = null
@@ -405,7 +504,7 @@ class StreamController(
                         hostId = hostId,
                         hostName = settings.deviceName,
                         code = code,
-                        ttlSeconds = settings.pairingExpirySeconds,
+                        ttlSeconds = if (expiresAt == Long.MAX_VALUE) 0 else settings.pairingExpirySeconds,
                         requireApproval = settings.requireHostApproval,
                         hostPubKey = SignalCrypto.encodePublicKey(hostRemoteKeyPair!!.public)
                     )
@@ -415,21 +514,30 @@ class StreamController(
     }
 
     internal fun onServiceHostStarted() {
-        val state = _hostState.value
-        val settings = cachedSettings
-        val code = PairingCodeGenerator.generateSixDigitCode()
-        val expiresAt = if (settings.pairingExpirySeconds > 0) {
-            System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
-        } else {
-            Long.MAX_VALUE
-        }
+        scope.launch {
+            val state = _hostState.value
+            val settings = settingsRepository.settings.first()
+            cachedSettings = settings
+            val code = if (settings.useFixedPairingCode) {
+                settingsRepository.getOrCreatePermanentPairingCode {
+                    PairingCodeGenerator.generateSixDigitCode()
+                }
+            } else {
+                PairingCodeGenerator.generateSixDigitCode()
+            }
+            val expiresAt = if (settings.useFixedPairingCode || settings.pairingExpirySeconds <= 0) {
+                Long.MAX_VALUE
+            } else {
+                System.currentTimeMillis() + settings.pairingExpirySeconds * 1000L
+            }
 
-        if (state.mode == ConnectionMode.LOCAL_WIFI) {
-            startLocalSignalingServer(settings, code, expiresAt)
-        } else {
-            startRemoteHostSignaling(settings, code, expiresAt)
+            if (state.mode == ConnectionMode.LOCAL_WIFI) {
+                startLocalSignalingServer(settings, code, expiresAt)
+            } else {
+                startRemoteHostSignaling(settings, code, expiresAt)
+            }
+            startHostTicker()
         }
-        startHostTicker()
     }
 
     private fun startLocalSignalingServer(
@@ -720,11 +828,24 @@ class StreamController(
         }
         if (rememberDevice && req.viewerDeviceId.isNotBlank()) {
             trustedIdsMemory.add(req.viewerDeviceId)
+            val existing = trustedDevicesMemory[req.viewerDeviceId]
+            trustedDevicesMemory[req.viewerDeviceId] = TrustedViewerDevice(
+                deviceId = req.viewerDeviceId,
+                viewerName = req.viewerName,
+                deviceModel = req.deviceModel,
+                approvedAtMs = System.currentTimeMillis(),
+                canSwitchCamera = existing?.canSwitchCamera ?: true,
+                canChangeQuality = existing?.canChangeQuality ?: true,
+                canAccessSharedFolder = existing?.canAccessSharedFolder ?: true
+            )
             scope.launch {
                 settingsRepository.trustViewerDevice(
                     viewerDeviceId = req.viewerDeviceId,
                     viewerName = req.viewerName,
-                    deviceModel = req.deviceModel
+                    deviceModel = req.deviceModel,
+                    canSwitchCamera = existing?.canSwitchCamera ?: true,
+                    canChangeQuality = existing?.canChangeQuality ?: true,
+                    canAccessSharedFolder = existing?.canAccessSharedFolder ?: true
                 )
             }
         }
@@ -810,6 +931,7 @@ class StreamController(
         }.getOrNull() ?: return
 
         activeViewerRequestId = req.requestId
+        activeViewerDeviceId = req.viewerDeviceId.takeIf { it.isNotBlank() }
         hostAesKey = aesKey
         val now = System.currentTimeMillis()
         _hostState.update {
@@ -913,6 +1035,7 @@ class StreamController(
                 webRtcEngine.handleRemoteAnswer(payload.sdp) { err ->
                     _hostState.update { it.copy(errorMessage = err) }
                 }
+                val perms = activeViewerPermissions()
                 sendEncryptedToViewer(
                     requestId,
                     DecryptedRtcPayload(
@@ -929,6 +1052,22 @@ class StreamController(
                         arg = resolveActiveHostQuality().name
                     )
                 )
+                sendEncryptedToViewer(
+                    requestId,
+                    DecryptedRtcPayload(
+                        kind = "host_state",
+                        command = "permissions",
+                        arg = "${perms?.canSwitchCamera ?: true},${perms?.canChangeQuality ?: true},${perms?.canAccessSharedFolder ?: true}"
+                    )
+                )
+                sendEncryptedToViewer(
+                    requestId,
+                    DecryptedRtcPayload(
+                        kind = "host_state",
+                        command = "shared_folder",
+                        arg = if (perms?.canAccessSharedFolder != false) cachedSettings.sharedFolderName else ""
+                    )
+                )
             }
             "ice" -> webRtcEngine.addIceCandidate(
                 payload.sdpMid,
@@ -936,15 +1075,88 @@ class StreamController(
                 payload.candidate
             )
             "cmd" -> when (payload.command) {
-                "switch_camera" -> switchHostCameraLens()
+                "switch_camera" -> {
+                    if (activeViewerPermissions()?.canSwitchCamera != false) {
+                        switchHostCameraLens()
+                    }
+                }
                 "set_quality" -> {
-                    val requested = VideoQualityPreset.entries.find { it.name == payload.arg }
-                    if (requested != null) {
-                        setHostLiveQuality(requested)
+                    if (activeViewerPermissions()?.canChangeQuality != false) {
+                        val requested = VideoQualityPreset.entries.find { it.name == payload.arg }
+                        if (requested != null) {
+                            setHostLiveQuality(requested)
+                        }
                     }
                 }
                 "request_photos" -> {
                     _hostState.update { it.copy(viewerRequestedPhotos = true) }
+                }
+                "list_folder" -> {
+                    if (activeViewerPermissions()?.canAccessSharedFolder == false) return
+                    val treeUri = cachedSettings.sharedFolderUri
+                    if (treeUri.isBlank()) {
+                        sendEncryptedToViewer(
+                            requestId,
+                            DecryptedRtcPayload(kind = "host_state", command = "folder_list", arg = "")
+                        )
+                        return
+                    }
+                    scope.launch {
+                        val items = withContext(Dispatchers.IO) {
+                            SharedFolderHelper.listImagesInTree(context, treeUri, maxItems = 120)
+                        }
+                        val encoded = items.joinToString("\n") { item ->
+                            "${Base64.encodeToString(item.docId.toByteArray(), Base64.NO_WRAP)}|${Base64.encodeToString(item.displayName.toByteArray(), Base64.NO_WRAP)}|${item.sizeBytes}"
+                        }
+                        val chunkSize = 14_000
+                        val chunks = if (encoded.isEmpty()) listOf("") else encoded.chunked(chunkSize)
+                        val chunkId = "fld_${UUID.randomUUID().toString().take(6)}"
+                        chunks.forEachIndexed { idx, piece ->
+                            if (activeViewerRequestId != requestId) return@launch
+                            sendEncryptedToViewer(
+                                requestId,
+                                DecryptedRtcPayload(
+                                    kind = "folder_list_chunk",
+                                    arg = cachedSettings.sharedFolderName,
+                                    chunkId = chunkId,
+                                    chunkIndex = idx,
+                                    chunkTotal = chunks.size,
+                                    data = piece
+                                )
+                            )
+                            delay(35L)
+                        }
+                    }
+                }
+                "fetch_folder_photo" -> {
+                    if (activeViewerPermissions()?.canAccessSharedFolder == false) return
+                    val docId = payload.arg
+                    val title = payload.data.ifBlank { "Folder Photo" }
+                    val treeUri = cachedSettings.sharedFolderUri
+                    if (treeUri.isBlank() || docId.isBlank()) return
+                    scope.launch {
+                        val jpeg = withContext(Dispatchers.IO) {
+                            SharedFolderHelper.readImageAsJpeg(context, treeUri, docId)
+                        } ?: return@launch
+                        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                        val chunks = b64.chunked(14_000)
+                        val chunkId = UUID.randomUUID().toString().take(8)
+                        chunks.forEachIndexed { cIdx, piece ->
+                            if (activeViewerRequestId != requestId) return@launch
+                            sendEncryptedToViewer(
+                                requestId,
+                                DecryptedRtcPayload(
+                                    kind = "photo_chunk",
+                                    arg = title,
+                                    chunkId = chunkId,
+                                    chunkIndex = cIdx,
+                                    chunkTotal = chunks.size,
+                                    data = piece
+                                )
+                            )
+                            delay(35L)
+                        }
+                    }
                 }
             }
         }
@@ -973,6 +1185,7 @@ class StreamController(
             }
         }
         activeViewerRequestId = null
+        activeViewerDeviceId = null
         hostAesKey = null
         webRtcEngine.closeSession()
         if (_hostState.value.status != HostStatus.IDLE) {
@@ -1085,6 +1298,7 @@ class StreamController(
         stopSignalingTransports()
         webRtcEngine.closeSession()
         activeViewerRequestId = null
+        activeViewerDeviceId = null
         hostAesKey = null
         pendingViewerRequests.clear()
         pendingViewerPubKeys.clear()
@@ -1148,6 +1362,7 @@ class StreamController(
         scope.launch {
             val settings = settingsRepository.settings.first()
             cachedSettings = settings
+            settingsRepository.saveLastViewerPairingCode(code)
             viewerDeviceId = settingsRepository.getOrCreateViewerDeviceId()
             viewerKeyPair = SignalCrypto.generateEphemeralKeyPair()
             viewerAesKey = null
@@ -1407,6 +1622,52 @@ class StreamController(
                                     _viewerState.update { it.copy(activeQuality = q) }
                                 }
                             }
+                            "permissions" -> {
+                                val parts = payload.arg.split(",")
+                                _viewerState.update {
+                                    it.copy(
+                                        canSwitchRemoteCamera = parts.getOrNull(0)?.toBooleanStrictOrNull() ?: true,
+                                        canChangeRemoteQuality = parts.getOrNull(1)?.toBooleanStrictOrNull() ?: true,
+                                        canBrowseSharedFolder = parts.getOrNull(2)?.toBooleanStrictOrNull() ?: true
+                                    )
+                                }
+                            }
+                            "shared_folder" -> {
+                                _viewerState.update { it.copy(hostSharedFolderName = payload.arg) }
+                            }
+                            "folder_list" -> {
+                                _viewerState.update { it.copy(isLoadingFolder = false, hostFolderItems = emptyList()) }
+                            }
+                        }
+                    }
+                    "folder_list_chunk" -> {
+                        if (payload.chunkId.isNotBlank() && payload.chunkTotal > 0) {
+                            val map = pendingPhotoChunks.getOrPut(payload.chunkId) { mutableMapOf() }
+                            map[payload.chunkIndex] = payload.data
+                            if (map.size >= payload.chunkTotal) {
+                                pendingPhotoChunks.remove(payload.chunkId)
+                                val assembled = (0 until payload.chunkTotal).joinToString("") { idx ->
+                                    map[idx].orEmpty()
+                                }
+                                val parsed = assembled.lines()
+                                    .filter { it.contains("|") }
+                                    .mapNotNull { line ->
+                                        val parts = line.split("|")
+                                        val docId = runCatching { String(Base64.decode(parts[0], Base64.DEFAULT)) }.getOrNull()
+                                        val name = runCatching { String(Base64.decode(parts[1], Base64.DEFAULT)) }.getOrNull()
+                                        val sz = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                                        if (!docId.isNullOrBlank() && !name.isNullOrBlank()) {
+                                            SharedFolderPhotoItem(docId = docId, displayName = name, sizeBytes = sz)
+                                        } else null
+                                    }
+                                _viewerState.update {
+                                    it.copy(
+                                        isLoadingFolder = false,
+                                        hostSharedFolderName = payload.arg.ifBlank { it.hostSharedFolderName },
+                                        hostFolderItems = parsed
+                                    )
+                                }
+                            }
                         }
                     }
                     "photo_chunk" -> {
@@ -1432,7 +1693,7 @@ class StreamController(
                                     _viewerState.update {
                                         it.copy(
                                             galleryPhotos = listOf(photo) + it.galleryPhotos,
-                                            snapshotMessage = "Received shared photo from Host"
+                                            snapshotMessage = "Received ${photo.title}"
                                         )
                                     }
                                 }
@@ -1447,6 +1708,25 @@ class StreamController(
                 disconnectViewerInternal(ViewerStatus.ERROR, env.reason)
             }
         }
+    }
+
+    fun requestListHostSharedFolder() {
+        if (_viewerState.value.status != ViewerStatus.STREAMING) return
+        _viewerState.update { it.copy(isLoadingFolder = true) }
+        sendEncryptedToHost(DecryptedRtcPayload(kind = "cmd", command = "list_folder"))
+    }
+
+    fun requestFetchFolderPhoto(item: SharedFolderPhotoItem) {
+        if (_viewerState.value.status != ViewerStatus.STREAMING) return
+        sendEncryptedToHost(
+            DecryptedRtcPayload(
+                kind = "cmd",
+                command = "fetch_folder_photo",
+                arg = item.docId,
+                data = item.displayName
+            )
+        )
+        _viewerState.update { it.copy(snapshotMessage = "Loading ${item.displayName}…") }
     }
 
     fun requestViewerSwitchCamera() {

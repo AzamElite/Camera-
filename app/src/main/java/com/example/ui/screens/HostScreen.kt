@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -115,8 +116,11 @@ fun HostScreen(
     onSwitchLens: () -> Unit,
     onSetLiveQuality: (VideoQualityPreset) -> Unit,
     onSharePhotos: (List<Uri>) -> Unit,
+    onSetSharedFolder: (Uri) -> Unit = {},
+    onClearSharedFolder: () -> Unit = {},
     onDismissPhotoRequest: () -> Unit = {},
     onUpdatePhotoShareLimit: (Int) -> Unit = {},
+    onUpdateRequireApproval: (Boolean) -> Unit = {},
     onToggleAudio: (Boolean) -> Unit,
     onRegenerateCode: () -> Unit,
     onApproveViewer: (String, Boolean) -> Unit,
@@ -159,6 +163,14 @@ fun HostScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             onSharePhotos(uris)
+        }
+    }
+
+    val sharedFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            onSetSharedFolder(uri)
         }
     }
 
@@ -208,11 +220,6 @@ fun HostScreen(
         val required = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             required.add(Manifest.permission.CAMERA)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            required.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (wantAudio &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -421,6 +428,38 @@ fun HostScreen(
                                 colors = SwitchDefaults.colors(checkedTrackColor = CobaltPrimary)
                             )
                         }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MidnightCard)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Pair Matching Code",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (!settings.requireHostApproval) {
+                                        "Any phone entering your 6-digit code connects immediately without pop-ups"
+                                    } else {
+                                        "First connection asks once; trusted phones reconnect automatically"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = !settings.requireHostApproval,
+                                onCheckedChange = { autoPair -> onUpdateRequireApproval(!autoPair) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = EmeraldLive),
+                                modifier = Modifier.testTag("host_autopair_switch")
+                            )
+                        }
                         Button(
                             onClick = ::handleStartPressed,
                             modifier = Modifier
@@ -505,6 +544,7 @@ fun HostScreen(
                 item {
                     PairingCodeCard(
                         hostState = hostState,
+                        useFixedCode = settings.useFixedPairingCode,
                         totalExpirySeconds = settings.pairingExpirySeconds,
                         copiedNotice = copiedNotice,
                         onCopy = {
@@ -676,6 +716,88 @@ fun HostScreen(
 
                 item {
                     TelemetryGrid(telemetry = hostState.telemetry)
+                }
+            }
+
+            // One-Time Shared Folder Access Card
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MidnightCard),
+                    border = BorderStroke(
+                        1.dp,
+                        if (settings.sharedFolderUri.isNotBlank()) EmeraldLive.copy(alpha = 0.55f) else OutlineSteel
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = if (settings.sharedFolderUri.isNotBlank()) EmeraldLive else CyanSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "SHARED FOLDER (ONE-TIME ACCESS)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (settings.sharedFolderUri.isNotBlank()) EmeraldLive else CyanSecondary
+                            )
+                        }
+                        Text(
+                            text = if (settings.sharedFolderUri.isNotBlank()) {
+                                "Authorized folder: ${settings.sharedFolderName.ifBlank { "Selected Folder" }}. Trusted viewers can browse and download photos from this folder every time without asking again."
+                            } else {
+                                "Pick one photo folder once (e.g. DCIM/Camera or Pictures). Trusted viewers can access photos inside it on every reconnect with zero repeated prompts."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { sharedFolderLauncher.launch(null) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("host_select_shared_folder_button"),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (settings.sharedFolderUri.isNotBlank()) "Change Folder" else "Select Folder Once",
+                                    maxLines = 1
+                                )
+                            }
+                            if (settings.sharedFolderUri.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = onClearSharedFolder,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("host_revoke_shared_folder_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.7f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert)
+                                ) {
+                                    Text("Revoke")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -874,13 +996,15 @@ private fun CameraPreviewViewport(
 @Composable
 private fun PairingCodeCard(
     hostState: HostSessionState,
+    useFixedCode: Boolean,
     totalExpirySeconds: Int,
     copiedNotice: Boolean,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit
 ) {
     val pairing = hostState.pairingCode
-    val hasTimeLimit = totalExpirySeconds > 0 &&
+    val hasTimeLimit = !useFixedCode &&
+        totalExpirySeconds > 0 &&
         pairing.expiresAtMs > 0L &&
         pairing.expiresAtMs != Long.MAX_VALUE
     val progress = if (hasTimeLimit) {
@@ -893,7 +1017,7 @@ private fun PairingCodeCard(
         colors = CardDefaults.cardColors(containerColor = MidnightCard),
         border = BorderStroke(
             1.dp,
-            if (pairing.isExpired) AmberPending.copy(alpha = 0.7f) else CobaltPrimary.copy(alpha = 0.55f)
+            if (hasTimeLimit && pairing.isExpired) AmberPending.copy(alpha = 0.7f) else CobaltPrimary.copy(alpha = 0.55f)
         )
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
@@ -903,12 +1027,13 @@ private fun PairingCodeCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "PAIRING CODE",
+                    text = if (useFixedCode) "FIXED PAIRING CODE" else "PAIRING CODE",
                     style = MaterialTheme.typography.labelSmall,
                     color = CyanSecondary
                 )
                 Text(
                     text = when {
+                        useFixedCode -> "Fixed • Never Changes"
                         !hasTimeLimit -> "Active • No Time Limit"
                         pairing.isExpired -> "EXPIRED"
                         else -> "Expires in ${pairing.remainingSeconds}s"

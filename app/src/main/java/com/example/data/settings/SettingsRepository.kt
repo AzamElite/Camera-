@@ -39,7 +39,12 @@ data class AppSettings(
     val pairingExpirySeconds: Int = 0,
     val requireHostApproval: Boolean = true,
     val enableAudioByDefault: Boolean = false,
-    val hostPhotoShareLimit: Int = 0 // 0 = No Limit, 1 = 1 Photo, 10 = 10 Photos
+    val hostPhotoShareLimit: Int = 0, // 0 = No Limit, 1 = 1 Photo, 10 = 10 Photos
+    val useFixedPairingCode: Boolean = true,
+    val permanentPairingCode: String = "",
+    val lastViewerPairingCode: String = "",
+    val sharedFolderUri: String = "",
+    val sharedFolderName: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -61,6 +66,11 @@ class SettingsRepository(private val context: Context) {
         val REQUIRE_HOST_APPROVAL = booleanPreferencesKey("require_host_approval")
         val ENABLE_AUDIO = booleanPreferencesKey("enable_audio")
         val HOST_PHOTO_SHARE_LIMIT = intPreferencesKey("host_photo_share_limit")
+        val USE_FIXED_PAIRING_CODE = booleanPreferencesKey("use_fixed_pairing_code")
+        val PERMANENT_PAIRING_CODE = stringPreferencesKey("permanent_pairing_code")
+        val LAST_VIEWER_PAIRING_CODE = stringPreferencesKey("last_viewer_pairing_code")
+        val SHARED_FOLDER_URI = stringPreferencesKey("shared_folder_uri")
+        val SHARED_FOLDER_NAME = stringPreferencesKey("shared_folder_name")
     }
 
     companion object {
@@ -81,7 +91,7 @@ class SettingsRepository(private val context: Context) {
         fun encodeTrustedRecord(device: TrustedViewerDevice): String {
             val safeName = device.viewerName.replace("|", " ").trim().ifBlank { "Trusted Viewer" }
             val safeModel = device.deviceModel.replace("|", " ").trim().ifBlank { "Android" }
-            return "${device.deviceId}|$safeName|$safeModel|${device.approvedAtMs}"
+            return "${device.deviceId}|$safeName|$safeModel|${device.approvedAtMs}|${device.canSwitchCamera}|${device.canChangeQuality}|${device.canAccessSharedFolder}"
         }
 
         fun decodeTrustedRecord(raw: String): TrustedViewerDevice? {
@@ -91,7 +101,10 @@ class SettingsRepository(private val context: Context) {
                 deviceId = parts[0],
                 viewerName = parts.getOrNull(1).orEmpty().ifBlank { "Trusted Viewer" },
                 deviceModel = parts.getOrNull(2).orEmpty().ifBlank { "Android" },
-                approvedAtMs = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+                approvedAtMs = parts.getOrNull(3)?.toLongOrNull() ?: 0L,
+                canSwitchCamera = parts.getOrNull(4)?.toBooleanStrictOrNull() ?: true,
+                canChangeQuality = parts.getOrNull(5)?.toBooleanStrictOrNull() ?: true,
+                canAccessSharedFolder = parts.getOrNull(6)?.toBooleanStrictOrNull() ?: true
             )
         }
     }
@@ -123,7 +136,12 @@ class SettingsRepository(private val context: Context) {
             pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: default.pairingExpirySeconds,
             requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: default.requireHostApproval,
             enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: default.enableAudioByDefault,
-            hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: default.hostPhotoShareLimit
+            hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: default.hostPhotoShareLimit,
+            useFixedPairingCode = prefs[Keys.USE_FIXED_PAIRING_CODE] ?: default.useFixedPairingCode,
+            permanentPairingCode = prefs[Keys.PERMANENT_PAIRING_CODE].orEmpty(),
+            lastViewerPairingCode = prefs[Keys.LAST_VIEWER_PAIRING_CODE].orEmpty(),
+            sharedFolderUri = prefs[Keys.SHARED_FOLDER_URI].orEmpty(),
+            sharedFolderName = prefs[Keys.SHARED_FOLDER_NAME].orEmpty()
         )
     }
 
@@ -137,17 +155,61 @@ class SettingsRepository(private val context: Context) {
         return generated
     }
 
+    suspend fun getOrCreatePermanentPairingCode(generator: () -> String): String {
+        val existing = settings.first().permanentPairingCode
+        if (existing.length == 6 && existing.all { it.isDigit() }) return existing
+        val generated = generator()
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.PERMANENT_PAIRING_CODE] = generated
+        }
+        return generated
+    }
+
+    suspend fun savePermanentPairingCode(code: String) {
+        if (code.length != 6 || !code.all { it.isDigit() }) return
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.PERMANENT_PAIRING_CODE] = code
+        }
+    }
+
+    suspend fun saveLastViewerPairingCode(code: String) {
+        if (code.length != 6 || !code.all { it.isDigit() }) return
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.LAST_VIEWER_PAIRING_CODE] = code
+        }
+    }
+
+    suspend fun setSharedFolder(uri: String, name: String) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.SHARED_FOLDER_URI] = uri
+            prefs[Keys.SHARED_FOLDER_NAME] = name
+        }
+    }
+
+    suspend fun clearSharedFolder() {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.SHARED_FOLDER_URI] = ""
+            prefs[Keys.SHARED_FOLDER_NAME] = ""
+        }
+    }
+
     suspend fun trustViewerDevice(
         viewerDeviceId: String,
         viewerName: String = "Trusted Viewer",
-        deviceModel: String = "Android"
+        deviceModel: String = "Android",
+        canSwitchCamera: Boolean = true,
+        canChangeQuality: Boolean = true,
+        canAccessSharedFolder: Boolean = true
     ) {
         if (viewerDeviceId.isBlank()) return
         val record = TrustedViewerDevice(
             deviceId = viewerDeviceId,
             viewerName = viewerName,
             deviceModel = deviceModel,
-            approvedAtMs = System.currentTimeMillis()
+            approvedAtMs = System.currentTimeMillis(),
+            canSwitchCamera = canSwitchCamera,
+            canChangeQuality = canChangeQuality,
+            canAccessSharedFolder = canAccessSharedFolder
         )
         context.settingsDataStore.edit { prefs ->
             val currentIds = prefs[Keys.TRUSTED_VIEWER_IDS] ?: emptySet()
@@ -156,6 +218,29 @@ class SettingsRepository(private val context: Context) {
                 .filterNot { it.startsWith("$viewerDeviceId|") }
                 .toSet()
             prefs[Keys.TRUSTED_VIEWER_RECORDS] = currentRecords + encodeTrustedRecord(record)
+        }
+    }
+
+    suspend fun updateTrustedDevicePermissions(
+        deviceId: String,
+        canSwitchCamera: Boolean,
+        canChangeQuality: Boolean,
+        canAccessSharedFolder: Boolean
+    ) {
+        if (deviceId.isBlank()) return
+        context.settingsDataStore.edit { prefs ->
+            val existing = (prefs[Keys.TRUSTED_VIEWER_RECORDS] ?: emptySet())
+                .mapNotNull(::decodeTrustedRecord)
+                .firstOrNull { it.deviceId == deviceId } ?: return@edit
+            val updated = existing.copy(
+                canSwitchCamera = canSwitchCamera,
+                canChangeQuality = canChangeQuality,
+                canAccessSharedFolder = canAccessSharedFolder
+            )
+            val others = (prefs[Keys.TRUSTED_VIEWER_RECORDS] ?: emptySet())
+                .filterNot { it.startsWith("$deviceId|") }
+                .toSet()
+            prefs[Keys.TRUSTED_VIEWER_RECORDS] = others + encodeTrustedRecord(updated)
         }
     }
 
@@ -199,7 +284,12 @@ class SettingsRepository(private val context: Context) {
                 pairingExpirySeconds = prefs[Keys.PAIRING_EXPIRY_SECONDS] ?: 0,
                 requireHostApproval = prefs[Keys.REQUIRE_HOST_APPROVAL] ?: true,
                 enableAudioByDefault = prefs[Keys.ENABLE_AUDIO] ?: false,
-                hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: 0
+                hostPhotoShareLimit = prefs[Keys.HOST_PHOTO_SHARE_LIMIT] ?: 0,
+                useFixedPairingCode = prefs[Keys.USE_FIXED_PAIRING_CODE] ?: true,
+                permanentPairingCode = prefs[Keys.PERMANENT_PAIRING_CODE].orEmpty(),
+                lastViewerPairingCode = prefs[Keys.LAST_VIEWER_PAIRING_CODE].orEmpty(),
+                sharedFolderUri = prefs[Keys.SHARED_FOLDER_URI].orEmpty(),
+                sharedFolderName = prefs[Keys.SHARED_FOLDER_NAME].orEmpty()
             )
             val updated = transform(current)
             prefs[Keys.DEVICE_NAME] = updated.deviceName
@@ -221,6 +311,13 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.HOST_PHOTO_SHARE_LIMIT] = when (updated.hostPhotoShareLimit) {
                 1, 10 -> updated.hostPhotoShareLimit
                 else -> 0
+            }
+            prefs[Keys.USE_FIXED_PAIRING_CODE] = updated.useFixedPairingCode
+            if (updated.permanentPairingCode.length == 6) {
+                prefs[Keys.PERMANENT_PAIRING_CODE] = updated.permanentPairingCode
+            }
+            if (updated.lastViewerPairingCode.length == 6) {
+                prefs[Keys.LAST_VIEWER_PAIRING_CODE] = updated.lastViewerPairingCode
             }
         }
     }

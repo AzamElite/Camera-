@@ -205,9 +205,10 @@ class WebRtcEngine(private val context: Context) {
         val bitrateParams =
             "x-google-min-bitrate=${quality.minBitrateKbps};x-google-start-bitrate=${quality.startBitrateKbps};x-google-max-bitrate=${quality.maxBitrateKbps}"
 
-        // Collect payload types that already have an a=fmtp line inside m=video
+        // Collect payload types inside m=video
         val existingFmtpPts = HashSet<String>()
         val targetCodecPts = LinkedHashSet<String>()
+        val h264Pts = LinkedHashSet<String>()
         var scanVideo = false
         for (line in lines) {
             when {
@@ -223,6 +224,9 @@ class WebRtcEngine(private val context: Context) {
                     val codec = rest.substringAfter(" ").uppercase()
                     if (codec.startsWith("VP8/") || codec.startsWith("VP9/") || codec.startsWith("H264/")) {
                         targetCodecPts.add(pt)
+                        if (codec.startsWith("H264/")) {
+                            h264Pts.add(pt)
+                        }
                     }
                 }
             }
@@ -232,7 +236,16 @@ class WebRtcEngine(private val context: Context) {
             if (line.startsWith("m=video")) {
                 inVideoSection = true
                 addedBandwidth = false
-                out.add(line)
+                val tokens = line.split(" ")
+                if (tokens.size > 3 && h264Pts.isNotEmpty()) {
+                    val header = tokens.take(3)
+                    val pts = tokens.drop(3)
+                    val preferred = pts.filter { h264Pts.contains(it) }
+                    val others = pts.filterNot { h264Pts.contains(it) }
+                    out.add((header + preferred + others).joinToString(" "))
+                } else {
+                    out.add(line)
+                }
                 continue
             }
             if (line.startsWith("m=") && !line.startsWith("m=video")) {

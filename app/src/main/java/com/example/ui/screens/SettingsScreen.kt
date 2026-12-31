@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -72,14 +75,25 @@ fun SettingsScreen(
     onUpdateTurnConfig: (String, String, String) -> Unit,
     onUpdateVideoQuality: (VideoQualityPreset) -> Unit,
     onUpdatePairingExpiry: (Int) -> Unit,
+    onUpdateUseFixedPairingCode: (Boolean) -> Unit = {},
     onUpdateRequireApproval: (Boolean) -> Unit,
     onUpdateAudioByDefault: (Boolean) -> Unit,
     onUpdatePhotoShareLimit: (Int) -> Unit = {},
+    onSetSharedFolder: (Uri) -> Unit = {},
+    onClearSharedFolder: () -> Unit = {},
+    onUpdateTrustedDevicePermissions: (String, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onRemoveTrustedViewer: (String) -> Unit = {},
     onClearTrustedViewers: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val sharedFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            onSetSharedFolder(uri)
+        }
+    }
     var deviceNameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
     var signalingUrlDraft by remember(settings.remoteSignalingUrl) { mutableStateOf(settings.remoteSignalingUrl) }
     var portDraft by remember(settings.localServerPort) { mutableStateOf(settings.localServerPort.toString()) }
@@ -344,6 +358,35 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
+                                    text = "Use Fixed Pairing Code",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = if (settings.permanentPairingCode.length == 6) {
+                                        "Saved code ${settings.permanentPairingCode} stays the same every time"
+                                    } else {
+                                        "Keep the same 6-digit code across restarts until you tap New Code"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.useFixedPairingCode,
+                                onCheckedChange = onUpdateUseFixedPairingCode,
+                                colors = SwitchDefaults.colors(checkedTrackColor = CobaltPrimary),
+                                modifier = Modifier.testTag("settings_fixed_code_switch")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
                                     text = "Require Host Approval",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = Color.White
@@ -455,6 +498,41 @@ fun SettingsScreen(
                             }
                         }
 
+                        Text(
+                            text = "SHARED FOLDER ACCESS (ONE-TIME)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanSecondary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { sharedFolderLauncher.launch(null) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_pick_shared_folder_button"),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.65f))
+                            ) {
+                                Text(
+                                    text = if (settings.sharedFolderUri.isNotBlank()) {
+                                        "Folder: ${settings.sharedFolderName.ifBlank { "Selected" }}"
+                                    } else {
+                                        "Pick Folder Once"
+                                    },
+                                    maxLines = 1
+                                )
+                            }
+                            if (settings.sharedFolderUri.isNotBlank()) {
+                                TextButton(onClick = onClearSharedFolder) {
+                                    Text("Revoke")
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -488,29 +566,87 @@ fun SettingsScreen(
                                         color = MidnightCardElevated,
                                         border = BorderStroke(1.dp, OutlineSteel)
                                     ) {
-                                        Row(
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = device.viewerName,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = Color.White
-                                                )
-                                                Text(
-                                                    text = "Model: ${device.deviceModel} • Auto-Allowed",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = CyanSecondary
-                                                )
-                                            }
-                                            TextButton(
-                                                onClick = { onRemoveTrustedViewer(device.deviceId) }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Text("Remove")
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = device.viewerName,
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = Color.White
+                                                    )
+                                                    Text(
+                                                        text = "Model: ${device.deviceModel} • Auto-Allowed",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = CyanSecondary
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = { onRemoveTrustedViewer(device.deviceId) }
+                                                ) {
+                                                    Text("Remove")
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                listOf(
+                                                    Triple("Cam", device.canSwitchCamera) { next: Boolean ->
+                                                        onUpdateTrustedDevicePermissions(
+                                                            device.deviceId,
+                                                            next,
+                                                            device.canChangeQuality,
+                                                            device.canAccessSharedFolder
+                                                        )
+                                                    },
+                                                    Triple("Quality", device.canChangeQuality) { next: Boolean ->
+                                                        onUpdateTrustedDevicePermissions(
+                                                            device.deviceId,
+                                                            device.canSwitchCamera,
+                                                            next,
+                                                            device.canAccessSharedFolder
+                                                        )
+                                                    },
+                                                    Triple("Folder", device.canAccessSharedFolder) { next: Boolean ->
+                                                        onUpdateTrustedDevicePermissions(
+                                                            device.deviceId,
+                                                            device.canSwitchCamera,
+                                                            device.canChangeQuality,
+                                                            next
+                                                        )
+                                                    }
+                                                ).forEach { (label, enabled, onToggle) ->
+                                                    Surface(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(48.dp)
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .clickable { onToggle(!enabled) },
+                                                        color = if (enabled) CobaltPrimary.copy(alpha = 0.85f) else MidnightCard,
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (enabled) CyanSecondary else OutlineSteel
+                                                        )
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Text(
+                                                                text = "$label: ${if (enabled) "ON" else "OFF"}",
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                color = Color.White,
+                                                                maxLines = 1
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

@@ -10,6 +10,7 @@ import com.example.data.local.ConnectionHistoryRepository
 import com.example.data.model.CameraLensFacing
 import com.example.data.model.ConnectionMode
 import com.example.data.model.DiscoveredHost
+import com.example.data.model.SharedFolderPhotoItem
 import com.example.data.model.VideoQualityPreset
 import com.example.data.settings.AppSettings
 import com.example.data.settings.SettingsRepository
@@ -59,6 +60,10 @@ class MainViewModel(
 
     fun shareHostPhotos(uris: List<Uri>) = streamController.shareHostPhotosWithViewer(uris)
 
+    fun setHostSharedFolder(uri: Uri) = streamController.setHostSharedFolder(uri)
+
+    fun clearHostSharedFolder() = streamController.clearHostSharedFolder()
+
     fun dismissHostPhotoRequest() = streamController.dismissHostPhotoRequest()
 
     fun toggleHostAudio(enabled: Boolean) = streamController.toggleHostAudio(enabled)
@@ -91,6 +96,10 @@ class MainViewModel(
     fun requestViewerQuality(preset: VideoQualityPreset) = streamController.requestViewerQuality(preset)
 
     fun requestPhotosFromHost() = streamController.requestPhotosFromHost()
+
+    fun requestListHostSharedFolder() = streamController.requestListHostSharedFolder()
+
+    fun requestFetchFolderPhoto(item: SharedFolderPhotoItem) = streamController.requestFetchFolderPhoto(item)
 
     fun saveViewerPhotoToGallery(photo: com.example.data.model.SharedGalleryPhoto) =
         streamController.saveViewerPhotoToGallery(photo)
@@ -174,6 +183,34 @@ class MainViewModel(
     fun updateHostPhotoShareLimit(limit: Int) {
         viewModelScope.launch {
             settingsRepository.updateSettings { it.copy(hostPhotoShareLimit = limit) }
+        }
+    }
+
+    fun updateUseFixedPairingCode(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(useFixedPairingCode = enabled) }
+        }
+    }
+
+    fun updateTrustedDevicePermissions(
+        deviceId: String,
+        canSwitchCamera: Boolean,
+        canChangeQuality: Boolean,
+        canAccessSharedFolder: Boolean
+    ) {
+        streamController.notifyTrustedPermissionsUpdated(
+            deviceId = deviceId,
+            canSwitchCamera = canSwitchCamera,
+            canChangeQuality = canChangeQuality,
+            canAccessSharedFolder = canAccessSharedFolder
+        )
+        viewModelScope.launch {
+            settingsRepository.updateTrustedDevicePermissions(
+                deviceId = deviceId,
+                canSwitchCamera = canSwitchCamera,
+                canChangeQuality = canChangeQuality,
+                canAccessSharedFolder = canAccessSharedFolder
+            )
         }
     }
 

@@ -19,10 +19,10 @@ enum class VideoQualityPreset(
     val startBitrateKbps: Int,
     val maxBitrateKbps: Int
 ) {
-    AUTO_SPEED("Auto (Wi-Fi FHD / Data HD)", 1280, 720, 30, 1200, 2200, 4500),
-    SD_480P_30("480p • 30 FPS", 640, 480, 30, 500, 850, 1400),
-    HD_720P_30("720p HD • 30 FPS", 1280, 720, 30, 1100, 1800, 3200),
-    FHD_1080P_30("1080p FHD • 30 FPS", 1920, 1080, 30, 2000, 3200, 5500)
+    AUTO_SPEED("Auto (Wi-Fi FHD / Data HD)", 1280, 720, 30, 1800, 3200, 6500),
+    SD_480P_30("480p • 30 FPS", 640, 480, 30, 700, 1100, 1800),
+    HD_720P_30("720p HD • 30 FPS", 1280, 720, 30, 1600, 2800, 5000),
+    FHD_1080P_30("1080p FHD • 30 FPS", 1920, 1080, 30, 2800, 4500, 8000)
 }
 
 enum class HostStatus(val label: String) {
@@ -94,7 +94,16 @@ data class TrustedViewerDevice(
     val deviceId: String,
     val viewerName: String,
     val deviceModel: String,
-    val approvedAtMs: Long
+    val approvedAtMs: Long,
+    val canSwitchCamera: Boolean = true,
+    val canChangeQuality: Boolean = true,
+    val canAccessSharedFolder: Boolean = true
+)
+
+data class SharedFolderPhotoItem(
+    val docId: String,
+    val displayName: String,
+    val sizeBytes: Long = 0L
 )
 
 data class SharedGalleryPhoto(

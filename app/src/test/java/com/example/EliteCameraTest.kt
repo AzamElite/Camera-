@@ -394,12 +394,15 @@ class EliteCameraTest {
     }
 
     @Test
-    fun `trusted viewer device record encodes and decodes name model and timestamp cleanly`() {
+    fun `trusted viewer device record encodes and decodes name model permissions and legacy format`() {
         val original = com.example.data.model.TrustedViewerDevice(
             deviceId = "dev-123",
             viewerName = "Azam | Phone",
             deviceModel = "Xiaomi 2312BPC51H",
-            approvedAtMs = 1767000000000L
+            approvedAtMs = 1767000000000L,
+            canSwitchCamera = false,
+            canChangeQuality = true,
+            canAccessSharedFolder = false
         )
         val encoded = SettingsRepository.encodeTrustedRecord(original)
         val decoded = SettingsRepository.decodeTrustedRecord(encoded)
@@ -407,5 +410,14 @@ class EliteCameraTest {
         assertEquals("Azam   Phone", decoded?.viewerName)
         assertEquals("Xiaomi 2312BPC51H", decoded?.deviceModel)
         assertEquals(1767000000000L, decoded?.approvedAtMs)
+        assertEquals(false, decoded?.canSwitchCamera)
+        assertEquals(true, decoded?.canChangeQuality)
+        assertEquals(false, decoded?.canAccessSharedFolder)
+
+        val legacyDecoded = SettingsRepository.decodeTrustedRecord("old-id|Old Phone|Pixel 8|1700000000000")
+        assertEquals("old-id", legacyDecoded?.deviceId)
+        assertEquals(true, legacyDecoded?.canSwitchCamera)
+        assertEquals(true, legacyDecoded?.canChangeQuality)
+        assertEquals(true, legacyDecoded?.canAccessSharedFolder)
     }
 }

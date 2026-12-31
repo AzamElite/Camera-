@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.LinkOff
@@ -93,6 +94,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.example.data.model.CameraLensFacing
 import com.example.data.model.ConnectionMode
 import com.example.data.model.DiscoveredHost
+import com.example.data.model.SharedFolderPhotoItem
 import com.example.data.model.SharedGalleryPhoto
 import com.example.data.model.VideoQualityPreset
 import com.example.data.model.ViewerStatus
@@ -130,6 +132,8 @@ fun ViewerScreen(
     onSwitchRemoteCamera: () -> Unit = {},
     onSelectRemoteQuality: (VideoQualityPreset) -> Unit = {},
     onRequestHostPhotos: () -> Unit = {},
+    onListSharedFolder: () -> Unit = {},
+    onFetchFolderPhoto: (SharedFolderPhotoItem) -> Unit = {},
     onSavePhotoToGallery: (SharedGalleryPhoto) -> Unit = {},
     onCaptureSnapshot: () -> Unit = {},
     onDismissSnapshotMessage: () -> Unit = {},
@@ -346,6 +350,16 @@ fun ViewerScreen(
                                     .fillMaxWidth()
                                     .testTag("viewer_code_input")
                             )
+                            if (settings.lastViewerPairingCode.length == 6 &&
+                                viewerState.pairingCodeInput == settings.lastViewerPairingCode
+                            ) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Remembered code loaded — tap Connect to reconnect automatically",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = EmeraldLive
+                                )
+                            }
 
                             Spacer(modifier = Modifier.height(14.dp))
 
@@ -558,10 +572,16 @@ fun ViewerScreen(
         ViewerGalleryDialog(
             photos = viewerState.galleryPhotos,
             isStreaming = viewerState.status == ViewerStatus.STREAMING,
+            canBrowseSharedFolder = viewerState.canBrowseSharedFolder,
+            sharedFolderName = viewerState.hostSharedFolderName,
+            folderItems = viewerState.hostFolderItems,
+            isLoadingFolder = viewerState.isLoadingFolder,
             previewPhoto = previewPhoto,
             onSelectPhoto = { previewPhoto = it },
             onClearPreview = { previewPhoto = null },
             onRequestHostPhotos = onRequestHostPhotos,
+            onListSharedFolder = onListSharedFolder,
+            onFetchFolderPhoto = onFetchFolderPhoto,
             onSavePhotoToGallery = onSavePhotoToGallery,
             onDismiss = {
                 previewPhoto = null
@@ -596,6 +616,7 @@ private fun RemoteStreamControlsCard(
             ) {
                 Button(
                     onClick = onSwitchRemoteCamera,
+                    enabled = viewerState.canSwitchRemoteCamera,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -610,7 +631,11 @@ private fun RemoteStreamControlsCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (viewerState.hostLensFacing == CameraLensFacing.BACK) "Use Front Cam" else "Use Rear Cam",
+                        text = when {
+                            !viewerState.canSwitchRemoteCamera -> "Cam Locked"
+                            viewerState.hostLensFacing == CameraLensFacing.BACK -> "Use Front Cam"
+                            else -> "Use Rear Cam"
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -676,43 +701,45 @@ private fun RemoteStreamControlsCard(
                 }
             }
 
-            Text(
-                text = "REMOTE QUALITY CONTROL",
-                style = MaterialTheme.typography.labelSmall,
-                color = CyanSecondary
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                VideoQualityPreset.entries.forEach { preset ->
-                    val selected = viewerState.activeQuality == preset
-                    val shortLabel = when (preset) {
-                        VideoQualityPreset.AUTO_SPEED -> "Auto"
-                        VideoQualityPreset.SD_480P_30 -> "480p"
-                        VideoQualityPreset.HD_720P_30 -> "720p"
-                        VideoQualityPreset.FHD_1080P_30 -> "1080p"
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelectRemoteQuality(preset) }
-                            .testTag("viewer_quality_${preset.name.lowercase()}"),
-                        color = if (selected) CobaltPrimary else MidnightCardElevated,
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) CyanSecondary else OutlineSteel
-                        )
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = shortLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold
+            if (viewerState.canChangeRemoteQuality) {
+                Text(
+                    text = "REMOTE QUALITY CONTROL",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VideoQualityPreset.entries.forEach { preset ->
+                        val selected = viewerState.activeQuality == preset
+                        val shortLabel = when (preset) {
+                            VideoQualityPreset.AUTO_SPEED -> "Auto"
+                            VideoQualityPreset.SD_480P_30 -> "480p"
+                            VideoQualityPreset.HD_720P_30 -> "720p"
+                            VideoQualityPreset.FHD_1080P_30 -> "1080p"
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectRemoteQuality(preset) }
+                                .testTag("viewer_quality_${preset.name.lowercase()}"),
+                            color = if (selected) CobaltPrimary else MidnightCardElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) CyanSecondary else OutlineSteel
                             )
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -985,29 +1012,31 @@ private fun FullscreenVideoDialog(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        VideoQualityPreset.entries.forEach { preset ->
-                            val selected = viewerState.activeQuality == preset
-                            val shortLabel = when (preset) {
-                                VideoQualityPreset.AUTO_SPEED -> "Auto"
-                                VideoQualityPreset.SD_480P_30 -> "480p"
-                                VideoQualityPreset.HD_720P_30 -> "720p"
-                                VideoQualityPreset.FHD_1080P_30 -> "1080p"
-                            }
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onSelectRemoteQuality(preset) },
-                                color = if (selected) CobaltPrimary.copy(alpha = 0.9f) else ObsidianBackground.copy(alpha = 0.75f),
-                                border = BorderStroke(1.dp, if (selected) CyanSecondary else OutlineSteel)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(shortLabel, style = MaterialTheme.typography.labelMedium, color = Color.White)
+                    if (viewerState.canChangeRemoteQuality) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VideoQualityPreset.entries.forEach { preset ->
+                                val selected = viewerState.activeQuality == preset
+                                val shortLabel = when (preset) {
+                                    VideoQualityPreset.AUTO_SPEED -> "Auto"
+                                    VideoQualityPreset.SD_480P_30 -> "480p"
+                                    VideoQualityPreset.HD_720P_30 -> "720p"
+                                    VideoQualityPreset.FHD_1080P_30 -> "1080p"
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSelectRemoteQuality(preset) },
+                                    color = if (selected) CobaltPrimary.copy(alpha = 0.9f) else ObsidianBackground.copy(alpha = 0.75f),
+                                    border = BorderStroke(1.dp, if (selected) CyanSecondary else OutlineSteel)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(shortLabel, style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                    }
                                 }
                             }
                         }
@@ -1019,6 +1048,7 @@ private fun FullscreenVideoDialog(
                     ) {
                         Button(
                             onClick = onSwitchRemoteCamera,
+                            enabled = viewerState.canSwitchRemoteCamera,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp),
@@ -1027,7 +1057,13 @@ private fun FullscreenVideoDialog(
                         ) {
                             Icon(Icons.Rounded.Cameraswitch, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (viewerState.hostLensFacing == CameraLensFacing.BACK) "Front Cam" else "Rear Cam")
+                            Text(
+                                when {
+                                    !viewerState.canSwitchRemoteCamera -> "Cam Locked"
+                                    viewerState.hostLensFacing == CameraLensFacing.BACK -> "Front Cam"
+                                    else -> "Rear Cam"
+                                }
+                            )
                         }
                         Button(
                             onClick = onCaptureSnapshot,
@@ -1062,13 +1098,26 @@ private fun FullscreenVideoDialog(
 private fun ViewerGalleryDialog(
     photos: List<SharedGalleryPhoto>,
     isStreaming: Boolean,
+    canBrowseSharedFolder: Boolean,
+    sharedFolderName: String,
+    folderItems: List<SharedFolderPhotoItem>,
+    isLoadingFolder: Boolean,
     previewPhoto: SharedGalleryPhoto?,
     onSelectPhoto: (SharedGalleryPhoto) -> Unit,
     onClearPreview: () -> Unit,
     onRequestHostPhotos: () -> Unit,
+    onListSharedFolder: () -> Unit,
+    onFetchFolderPhoto: (SharedFolderPhotoItem) -> Unit,
     onSavePhotoToGallery: (SharedGalleryPhoto) -> Unit,
     onDismiss: () -> Unit
 ) {
+    DisposableEffect(isStreaming, canBrowseSharedFolder, sharedFolderName) {
+        if (isStreaming && canBrowseSharedFolder && sharedFolderName.isNotBlank() && folderItems.isEmpty()) {
+            onListSharedFolder()
+        }
+        onDispose {}
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1093,7 +1142,10 @@ private fun ViewerGalleryDialog(
                     Text(
                         text = if (previewPhoto != null) previewPhoto.title else "Viewer Gallery (${photos.size})",
                         style = MaterialTheme.typography.titleLarge,
-                        color = Color.White
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     IconButton(onClick = if (previewPhoto != null) onClearPreview else onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close gallery", tint = Color.White)
@@ -1136,6 +1188,82 @@ private fun ViewerGalleryDialog(
                         )
                     }
                 } else {
+                    if (isStreaming && canBrowseSharedFolder) {
+                        OutlinedButton(
+                            onClick = onListSharedFolder,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("browse_host_folder_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f))
+                        ) {
+                            Icon(
+                                Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = CyanSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    isLoadingFolder -> "Loading Host Folder…"
+                                    sharedFolderName.isNotBlank() -> "Browse Host Folder: $sharedFolderName"
+                                    else -> "Browse Host Shared Folder"
+                                },
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (folderItems.isNotEmpty()) {
+                            Text(
+                                text = "HOST FOLDER PHOTOS (${folderItems.size}) — TAP TO VIEW",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldLive
+                            )
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(160.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(folderItems, key = { it.docId }) { item ->
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onFetchFolderPhoto(item) },
+                                        color = MidnightCardElevated,
+                                        border = BorderStroke(1.dp, OutlineSteel)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = item.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.Download,
+                                                contentDescription = "Fetch photo",
+                                                tint = CyanSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (isStreaming) {
                         Button(
                             onClick = {
@@ -1156,7 +1284,7 @@ private fun ViewerGalleryDialog(
                     }
                     if (photos.isEmpty()) {
                         Text(
-                            text = "No snapshots or shared photos yet. Tap Snapshot during live stream or tap Request Photos from Host Phone above.",
+                            text = "No snapshots or shared photos yet. Tap Snapshot during live stream, browse the Host shared folder, or tap Request Photos from Host Phone.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
